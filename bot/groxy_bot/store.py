@@ -268,3 +268,34 @@ class Store:
                 (public_key, since),
             )
         )
+
+
+def last_handshakes(db: sqlite3.Connection, keys: Iterable[str]) -> dict[str, int]:
+    """Последний handshake профилей `keys` по истории снимков.
+
+    Ядро обнуляет latest_handshake при перезагрузке узла или подъёме wg0, и
+    после этого все, кто ещё не переподключился, выглядели бы «ни разу не
+    подключавшимися», а список по давности перемешался бы. История помнит
+    неделю, на это время её хватает.
+
+    Спрашивать стоит только о тех, у кого ядро отдало ноль: у остальных
+    значение ядра и так свежее истории. Полный проход по неделе снимков
+    занимает сотни миллисекунд на каждое нажатие кнопки, а по индексу для
+    нескольких ключей выходит в разы быстрее.
+
+    Таблицы может не быть: её создаёт groxy-snapshot, а бот обязан работать и
+    без него. Тогда ответ пустой, и бот обходится тем, что сказало ядро.
+    """
+    wanted = sorted(set(keys))
+    if not wanted:
+        return {}
+    marks = ",".join("?" * len(wanted))
+    try:
+        rows = db.execute(
+            "SELECT public_key, MAX(latest_handshake) FROM peer_samples"
+            f" WHERE public_key IN ({marks}) GROUP BY public_key",
+            wanted,
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    return {key: int(value) for key, value in rows if value}

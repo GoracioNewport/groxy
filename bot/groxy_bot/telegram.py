@@ -145,8 +145,14 @@ class Telegram:
         text: str,
         *,
         keyboard: list[list[dict[str, str]]] | None = None,
+        parse_mode: str | None = None,
     ) -> int:
         payload: dict[str, Any] = {"chat_id": chat_id, "text": text}
+        # Разметка включается только там, где текст собран под неё и имена в
+        # нём экранированы. Включённая для всех, она сломала бы любое
+        # сообщение с «<» в имени профиля или в выводе CLI.
+        if parse_mode is not None:
+            payload["parse_mode"] = parse_mode
         if keyboard is not None:
             payload["reply_markup"] = json.dumps({"inline_keyboard": keyboard})
         result = self._call("sendMessage", payload)
@@ -159,12 +165,15 @@ class Telegram:
         text: str,
         *,
         keyboard: list[list[dict[str, str]]] | None = None,
+        parse_mode: str | None = None,
     ) -> None:
         payload: dict[str, Any] = {
             "chat_id": chat_id,
             "message_id": message_id,
             "text": text,
         }
+        if parse_mode is not None:
+            payload["parse_mode"] = parse_mode
         if keyboard is not None:
             payload["reply_markup"] = json.dumps({"inline_keyboard": keyboard})
         try:

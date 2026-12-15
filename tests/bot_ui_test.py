@@ -4,6 +4,7 @@
 Ни сети, ни узла, ни токена: Telegram и CLI подменены.
 """
 
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -31,11 +32,17 @@ def check(what, want, got):
         failed += 1
 
 
+def key_for(name):
+    # Ключ WireGuard: 44 символа base64. У каждого профиля свой, иначе поиск
+    # по ключу из кнопки не отличил бы одного от другого.
+    return (name.replace("-", "") * 43)[:43] + "="
+
+
 def client(name, handshake, rx=0, tx=0, endpoint=None):
     return Client(
         name=name,
         address="10.66.66.2",
-        public_key="k" * 43 + "=",
+        public_key=key_for(name),
         endpoint=endpoint,
         latest_handshake=handshake,
         rx=rx,
@@ -72,6 +79,13 @@ text = ui.clients_list(SNAPSHOT, NOW)
 check("считает профили", True, "Профилей: 3" in text)
 check("считает тех, кто на связи", True, "на связи: 1" in text)
 check("называет портал", True, "nether" in text)
+check("разбивка по давности", True, "🟢 на связи: 1" in text and "⚫ ни разу: 1" in text)
+check("пустые группы не показаны", False, "больше месяца" in text)
+check("размечен как HTML", True, "<b>" in text)
+# Имя портала попадает в HTML-текст. Неэкранированная «<» сломала бы разметку,
+# и Telegram отказал бы в отправке всего экрана.
+odd_portal = Snapshot(NOW, PortalLink("a<b", None, NOW, 0, 0), (ONLINE,))
+check("имя портала экранировано", True, "a&lt;b" in ui.clients_list(odd_portal, NOW))
 
 print("== портала нет — об этом сказано прямо ==")
 # Без портала зарубежный трафик никуда не идёт. Пропустить строку означало бы
@@ -94,7 +108,7 @@ rows = ui.clients_keyboard(SNAPSHOT.clients, NOW)
 datas = [b["callback_data"] for row in rows for b in row]
 check("по кнопке на профиль плюс возврат", 4, len(datas))
 # 64 байта — предел callback_data, а имя профиля бывает до 63 символов.
-# Поэтому в кнопке номер, а не имя: иначе длинное имя обрезалось бы и кнопка
+# Поэтому в кнопке ключ, а не имя: иначе длинное имя обрезалось бы и кнопка
 # «удалить» указала бы на соседа.
 long_name = client("x" * 63, NOW)
 long_rows = ui.clients_keyboard([long_name], NOW)
@@ -103,13 +117,36 @@ check(
     True,
     all(len(b["callback_data"].encode()) <= 64 for row in long_rows for b in row),
 )
+check(
+    "самое длинное действие с ключом влезает в 64 байта",
+    True,
+    len(f"reissue!:{long_name.public_key}".encode()) <= 64,
+)
+
+print("== порядок: сверху недавние ==")
+MONTHS = client("delta", NOW - 45 * 86400)
+HOURS = client("epsilon", NOW - 5 * 3600)
+shuffled = (NEVER, MONTHS, ONLINE, HOURS, STALE)
+labels = [b["text"] for row in ui.clients_keyboard(shuffled, NOW) for b in row][:-1]
+check(
+    "по убыванию давности, «ни разу» внизу",
+    ["🟢 alpha · сейчас", "🟡 beta · 1 ч", "🟡 epsilon · 5 ч", "🔴 delta · 45 дн", "⚫ gamma · ни разу"],
+    labels,
+)
+same = (client("b", NOW - 100), client("a", NOW - 100))
+check("при равной давности по имени", ["a", "b"], [c.name for c in ui.by_recency(same)])
+check("месяц без малого — ещё не красный", "⚪", ui.recency_group(client("z", NOW - 29 * 86400), NOW)[0])
 
 print("== подтверждение опасного ==")
 for action in ("rm", "reissue"):
-    kb = ui.confirm_keyboard(action, 2)
+    kb = ui.confirm_keyboard(action, ONLINE.public_key)
     datas = [b["callback_data"] for row in kb for b in row]
-    check(f"{action}: подтверждение отличается от самого действия", True, f"{action}!:2" in datas)
-    check(f"{action}: есть отмена", True, "peer:2" in datas)
+    check(
+        f"{action}: подтверждение отличается от самого действия",
+        True,
+        f"{action}!:{ONLINE.public_key}" in datas,
+    )
+    check(f"{action}: есть отмена", True, f"peer:{ONLINE.public_key}" in datas)
 check(
     "текст про удаление предупреждает о невозвратности",
     True,
@@ -149,12 +186,14 @@ check("id бота виден", True, redacted.startswith("100000002:"))
 class FakeApi:
     def __init__(self):
         self.sent = []
+        self.keyboards = []
         self.answered = []
         self.documents = []
         self.photos = []
 
-    def send(self, chat_id, text, keyboard=None):
+    def send(self, chat_id, text, keyboard=None, parse_mode=None):
         self.sent.append((chat_id, text))
+        self.keyboards.append(keyboard)
         return 1
 
     def send_document(self, chat_id, content, filename, caption=""):
@@ -163,8 +202,9 @@ class FakeApi:
     def send_photo(self, chat_id, image, caption=""):
         self.photos.append((image, caption))
 
-    def edit(self, chat_id, message_id, text, keyboard=None):
+    def edit(self, chat_id, message_id, text, keyboard=None, parse_mode=None):
         self.sent.append((chat_id, text))
+        self.keyboards.append(keyboard)
 
     def answer_callback(self, callback_id, text=""):
         self.answered.append(callback_id)
@@ -201,7 +241,7 @@ def make_bot():
     bot._api = FakeApi()
     bot._groxy = FakeGroxy()
     bot._pending = {}
-    bot._shown = {}
+    bot._db = sqlite3.connect(":memory:")
     return bot
 
 
@@ -226,20 +266,50 @@ check("владелец получает ответ", 1, len(bot._api.sent))
 
 print("== удаление требует двух нажатий ==")
 bot = make_bot()
-bot._shown[100000001] = list(SNAPSHOT.clients)
 bot._dispatch(Update(1, chat_id=100000001, user_id=100000001, text=None,
-                     callback_data="rm:0", callback_id="c1", message_id=5))
+                     callback_data=f"rm:{STALE.public_key}", callback_id="c1", message_id=5))
 check("первое нажатие не удаляет", [], [c for c in bot._groxy.calls if c[0] == "remove"])
 bot._dispatch(Update(2, chat_id=100000001, user_id=100000001, text=None,
-                     callback_data="rm!:0", callback_id="c2", message_id=5))
-check("второе удаляет", [("remove", "alpha")], [c for c in bot._groxy.calls if c[0] == "remove"])
+                     callback_data=f"rm!:{STALE.public_key}", callback_id="c2", message_id=5))
+check("второе удаляет", [("remove", "beta")], [c for c in bot._groxy.calls if c[0] == "remove"])
 
 print("== устаревшая кнопка не бьёт по соседу ==")
+# Профиль удалили с другого устройства, а сообщение со старым списком осталось
+# открытым. Список сортируется по давности и перестраивается каждую минуту,
+# поэтому номер строки из старого сообщения указал бы на соседа.
 bot = make_bot()
-bot._shown[100000001] = [ONLINE]
+gone = client("removed-elsewhere", NOW)
 bot._dispatch(Update(1, chat_id=100000001, user_id=100000001, text=None,
-                     callback_data="rm!:2", callback_id="c1", message_id=5))
-check("номера вне списка — ничего не удалено", [], [c for c in bot._groxy.calls if c[0] == "remove"])
+                     callback_data=f"rm!:{gone.public_key}", callback_id="c1", message_id=5))
+check("ключа нет в снимке — ничего не удалено", [], [c for c in bot._groxy.calls if c[0] == "remove"])
+bot._dispatch(Update(2, chat_id=100000001, user_id=100000001, text=None,
+                     callback_data="rm!:0", callback_id="c2", message_id=5))
+check("номер старого образца — тоже ничего", [], [c for c in bot._groxy.calls if c[0] == "remove"])
+
+print("== кнопка из списка открывает именно своего ==")
+bot = make_bot()
+bot._groxy.stats = lambda name=None: Snapshot(NOW, SNAPSHOT.portal, shuffled)
+bot._dispatch(Update(1, chat_id=100000001, user_id=100000001, text=None,
+                     callback_data="list", callback_id="c1", message_id=5))
+buttons = [b for row in bot._api.keyboards[-1] for b in row][:-1]
+pressed = buttons[3]
+check("четвёртая сверху — delta", True, "delta" in pressed["text"])
+bot._dispatch(Update(2, chat_id=100000001, user_id=100000001, text=None,
+                     callback_data=pressed["callback_data"], callback_id="c2", message_id=5))
+check("карточка delta", True, bot._api.sent[-1][1].startswith("delta"))
+
+print("== история возвращает давность после подъёма wg0 ==")
+# Ядро обнулило handshake, а снимки помнят, что gamma была на связи час назад.
+bot = make_bot()
+bot._db.execute(
+    "CREATE TABLE peer_samples (taken_at INTEGER, public_key TEXT, latest_handshake INTEGER)"
+)
+bot._db.execute(
+    "INSERT INTO peer_samples VALUES (?, ?, ?)", (NOW - 3000, NEVER.public_key, NOW - 3600)
+)
+merged = {c.name: c.latest_handshake for c in bot._snapshot().clients}
+check("взят handshake из истории", NOW - 3600, merged["gamma"])
+check("свежий из ядра не перебит старым", NOW - 30, merged["alpha"])
 
 print("== команда отменяет незаконченный диалог ==")
 bot = make_bot()
@@ -251,9 +321,8 @@ check("диалог сброшен", {}, bot._pending)
 
 print("== перевыпуск — это пересоздание ==")
 bot = make_bot()
-bot._shown[100000001] = list(SNAPSHOT.clients)
 bot._dispatch(Update(1, chat_id=100000001, user_id=100000001, text=None,
-                     callback_data="reissue!:0", callback_id="c1", message_id=5))
+                     callback_data=f"reissue!:{ONLINE.public_key}", callback_id="c1", message_id=5))
 order = [c[0] for c in bot._groxy.calls if c[0] in ("remove", "add")]
 # Порядок обязателен: add-client при занятом имени отказывает отдельным кодом.
 check("сначала удаление, потом создание", ["remove", "add"], order)
@@ -271,12 +340,11 @@ print("== конфиг всё равно доходит, если файл не 
 from groxy_bot import net as net_module  # noqa: E402
 
 bot = make_bot()
-bot._shown[100000001] = list(SNAPSHOT.clients)
 bot._api.send_document = lambda *a, **k: (_ for _ in ()).throw(
     net_module.TransportError("timed out", "wg1")
 )
 bot._dispatch(Update(1, chat_id=100000001, user_id=100000001, text=None,
-                     callback_data="reissue!:0", callback_id="c1", message_id=5))
+                     callback_data=f"reissue!:{ONLINE.public_key}", callback_id="c1", message_id=5))
 check("конфиг отдан текстом", True, any("[Interface]" in t for _, t in bot._api.sent))
 check(
     "предупреждение тоже",
