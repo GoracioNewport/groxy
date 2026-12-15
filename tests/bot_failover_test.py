@@ -191,6 +191,88 @@ check(
     f.evaluate(snapshot(after - 10, name="nether"), after),
 )
 
+print("== ручное переключение на портал, до которого туннель не встал ==")
+# 06.12: переход на nether «прошёл», а UDP до него не доходил. Клиенты и бот
+# остались без связи, а пауза от мотания не давала автопереключению вернуть
+# прежний портал полчаса.
+
+
+class StatsGroxy(FakeGroxy):
+    """CLI, у которого туннель работает только до перечисленных порталов."""
+
+    def __init__(self, working, **kw):
+        super().__init__(**kw)
+        self.working = set(working)
+        self.active = "sweden"
+
+    def use_portal(self, name):
+        super().use_portal(name)
+        self.active = name
+
+    def list_portals(self):
+        return tuple(
+            PortalInfo(p.name, p.name == self.active, p.endpoint, p.port, p.tunnel_portal_ip)
+            for p in self.portals
+        )
+
+    def stats(self):
+        import time as _t
+        hs = int(_t.time()) if self.active in self.working else 0
+        return snapshot(hs, name=self.active)
+
+
+def make_manual(groxy):
+    f = make(groxy, policy=FailoverPolicy(confirm_seconds=10))
+    ticks = iter(range(0, 1000, 5))
+    f._clock = lambda: next(ticks)
+    f._sleep = lambda s: None
+    # Reporter отвечает тогда же, когда есть handshake: подменяем только сеть.
+    import groxy_bot.failover as fo
+    fo.net.get_json = lambda *a, **kw: {"ok": True}
+    return f
+
+
+groxy = StatsGroxy(working={"sweden"})
+f = make_manual(groxy)
+message = f.switch_manually("nether")
+check("ушли и вернулись", ["nether", "sweden"], groxy.switched)
+check("сказано, что вернули", True, "вернул «sweden»" in message)
+check("одной строкой", 1, len(message.strip().splitlines()))
+check("пауза от мотания не держит", None, f._int("last_switch_at"))
+
+print("== ручное переключение на рабочий портал ==")
+groxy = StatsGroxy(working={"sweden", "nether"})
+f = make_manual(groxy)
+message = f.switch_manually("nether")
+check("переключились один раз", ["nether"], groxy.switched)
+check("сказано, что туннель проверен", True, "проверен" in message)
+check("пауза взведена", True, f._int("last_switch_at") is not None)
+
+print("== не работает ни новый, ни прежний ==")
+groxy = StatsGroxy(working=set())
+f = make_manual(groxy)
+message = f.switch_manually("nether")
+check("всё равно вернули прежний", ["nether", "sweden"], groxy.switched)
+check("сказано, что и он молчит", True, "не отвечает" in message)
+
+print("== reporter не отвечает при свежем handshake ==")
+# Как 11.09: WireGuard договаривается, а данные не ходят.
+import groxy_bot.failover as fo  # noqa: E402
+
+groxy = StatsGroxy(working={"sweden", "nether"})
+f = make_manual(groxy)
+
+
+def reporter(address, port, path, device=None, timeout=None):
+    if groxy.active == "nether":
+        raise fo.net.TransportError("TimeoutError: timed out", device)
+    return {"ok": True}
+
+
+fo.net.get_json = reporter
+message = f.switch_manually("nether")
+check("вернули прежний", ["nether", "sweden"], groxy.switched)
+
 print()
 print(f"прошло: {passed}, упало: {failed}")
 sys.exit(1 if failed else 0)
