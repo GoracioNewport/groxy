@@ -415,15 +415,23 @@ class Bot:
         if target is None:
             self._show_portals(chat_id, None)
             return
-        # Прежний портал предупреждаем, чтобы его watchdog не решил, что бот
-        # умер: пинги к нему прекратятся, а он об этом знать не обязан.
-        self._failover.announce_manual_switch(target.name)
-        self._groxy.use_portal(target.name)
-        self._api.send(
-            chat_id,
-            f"Активный портал теперь «{target.name}». Handshake сойдётся "
-            "примерно за полминуты.",
-        )
+        # Предупреждаем до переключения: пока старый туннель жив, сообщение
+        # точно уйдёт. Дальше бот ходит в Telegram через новый портал, и если
+        # тот не заработает, без этой строки владелец видел бы просто тишину.
+        # Неудача этой строки не должна отменять переключение: кнопку жмут
+        # как раз тогда, когда текущий портал работает плохо.
+        try:
+            self._api.send(
+                chat_id,
+                f"Переключаю на «{target.name}» и проверяю туннель. Если он не "
+                "заработает, верну прежний портал сам.",
+            )
+        except (net.TransportError, telegram.TelegramError) as exc:
+            log.info("не удалось предупредить о переключении: %s", exc)
+        # Предупреждение прежнему порталу, проверка туннеля и возврат живут в
+        # failover: ручное переключение обязано быть таким же безопасным, как
+        # автоматическое.
+        self._api.send(chat_id, self._failover.switch_manually(target.name))
         self._show_portals(chat_id, None)
 
     def _show_client(self, chat_id: int, message_id: int | None, argument: str) -> None:
