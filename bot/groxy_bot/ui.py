@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import html
 import time
 from typing import Sequence
 
@@ -54,21 +55,85 @@ def is_online(client: Client, now: int | None = None) -> bool:
     return moment - client.latest_handshake <= ONLINE_WITHIN_SECONDS
 
 
+# Группы давности для списка профилей: метка, подпись, верхняя граница
+# возраста handshake в секундах. Месяц — порог, на котором раньше срабатывал
+# алерт о молчащих; теперь это просто красная метка в списке.
+RECENCY_GROUPS = (
+    ("🟢", "на связи", ONLINE_WITHIN_SECONDS),
+    ("🟡", "за сутки", 86400),
+    ("⚪", "за месяц", 30 * 86400),
+    ("🔴", "больше месяца", None),
+)
+NEVER_MARK = ("⚫", "ни разу")
+
+
+def recency_group(client: Client, now: int | None = None) -> tuple[str, str]:
+    """Метка и подпись группы, в которую попадает профиль по давности."""
+    if not client.latest_handshake:
+        return NEVER_MARK
+    moment = now if now is not None else int(time.time())
+    age = moment - client.latest_handshake
+    for mark, label, limit in RECENCY_GROUPS:
+        if limit is None or age <= limit:
+            return mark, label
+    return RECENCY_GROUPS[-1][:2]
+
+
+def by_recency(clients: Sequence[Client]) -> list[Client]:
+    """Сверху те, кто был на связи недавно; «ни разу» в самом низу.
+
+    При равной давности по имени, иначе порядок прыгал бы между нажатиями.
+    """
+    return sorted(clients, key=lambda c: (-c.latest_handshake, c.name))
+
+
+def short_age(client: Client, now: int | None = None) -> str:
+    """Давность для подписи кнопки: коротко, длинную Telegram обрежет."""
+    if not client.latest_handshake:
+        return "ни разу"
+    moment = now if now is not None else int(time.time())
+    delta = moment - client.latest_handshake
+    if delta <= ONLINE_WITHIN_SECONDS:
+        return "сейчас"
+    if delta < 3600:
+        return f"{delta // 60} мин"
+    if delta < 86400:
+        return f"{delta // 3600} ч"
+    return f"{delta // 86400} дн"
+
+
 def clients_list(snapshot: Snapshot, now: int | None = None) -> str:
+    """Заголовок над кнопками профилей. HTML: отправлять с parse_mode=HTML."""
     moment = now if now is not None else int(time.time())
     online = [c for c in snapshot.clients if is_online(c, moment)]
 
-    lines = [f"Профилей: {len(snapshot.clients)}, на связи: {len(online)}"]
+    lines = [
+        f"<b>Профилей: {len(snapshot.clients)}</b>, на связи: {len(online)}"
+    ]
 
     if snapshot.portal:
         lines.append(
-            f"Портал {snapshot.portal.name}: "
+            f"Портал <b>{html.escape(snapshot.portal.name)}</b>: "
             f"{human_age(snapshot.portal.latest_handshake, moment)}"
         )
     else:
         # Отсутствие портала — не мелочь оформления: без него зарубежный
         # трафик никуда не идёт, и молчать об этом нельзя.
-        lines.append("Портал: не выбран")
+        lines.append("Портал: <b>не выбран</b>")
+
+    counts: dict[tuple[str, str], int] = {}
+    for client in snapshot.clients:
+        group = recency_group(client, moment)
+        counts[group] = counts.get(group, 0) + 1
+    groups = [g[:2] for g in RECENCY_GROUPS] + [NEVER_MARK]
+    tally = [f"{mark} {label}: {counts[(mark, label)]}"
+             for mark, label in groups if (mark, label) in counts]
+    if tally:
+        lines.append("")
+        lines.extend(tally)
+        lines.append("")
+        lines.append("<i>Сверху — кто был на связи недавно. "
+                     "Нажмите на профиль, чтобы им управлять.</i>")
 
     return "\n".join(lines)
 
@@ -114,11 +179,13 @@ def summary(snapshot: Snapshot, now: int | None = None) -> str:
 
 # -- клавиатуры -------------------------------------------------------------
 #
-# callback_data ограничен 64 байтами, и имя профиля туда влезает не всегда:
-# validate_peer_name разрешает до 63 символов. Поэтому в кнопку кладётся
-# порядковый номер в списке, а не имя, — а список бот перечитывает на каждое
-# нажатие. Иначе длинное имя обрезалось бы, и кнопка «удалить» указала бы на
-# соседа.
+# Кнопки профилей несут публичный ключ, а не имя и не номер в списке.
+# Имя не годится: callback_data ограничен 64 байтами, а validate_peer_name
+# разрешает до 63 символов. Номер не годится тоже: список отсортирован по
+# давности и перестраивается каждую минуту, и номер из старого сообщения
+# указал бы на соседа — кнопка «удалить» снесла бы чужой профиль. Ключ
+# WireGuard — 44 символа base64 без двоеточий, переживает переименование, и с
+# самым длинным действием «reissue!:» занимает 53 байта.
 
 
 def main_menu() -> list[list[dict[str, str]]]:
@@ -188,29 +255,35 @@ def alerts_text(rows: Sequence, now: int | None = None) -> str:
 
 
 def clients_keyboard(clients: Sequence[Client], now: int | None = None) -> list[list[dict[str, str]]]:
+    """Кнопка на профиль, в порядке by_recency: давность видна до нажатия."""
     moment = now if now is not None else int(time.time())
     rows: list[list[dict[str, str]]] = []
-    for index, client in enumerate(clients):
-        mark = "•" if is_online(client, moment) else "◦"
+    for client in by_recency(clients):
+        mark, _ = recency_group(client, moment)
         rows.append(
-            [{"text": f"{mark} {client.name}", "callback_data": f"peer:{index}"}]
+            [
+                {
+                    "text": f"{mark} {client.name} · {short_age(client, moment)}",
+                    "callback_data": f"peer:{client.public_key}",
+                }
+            ]
         )
     rows.append([{"text": "← Назад", "callback_data": "menu"}])
     return rows
 
 
-def client_keyboard(index: int) -> list[list[dict[str, str]]]:
+def client_keyboard(key: str) -> list[list[dict[str, str]]]:
     return [
         [
-            {"text": "Перевыпустить конфиг", "callback_data": f"reissue:{index}"},
-            {"text": "Переименовать", "callback_data": f"rename:{index}"},
+            {"text": "Перевыпустить конфиг", "callback_data": f"reissue:{key}"},
+            {"text": "Переименовать", "callback_data": f"rename:{key}"},
         ],
-        [{"text": "Удалить", "callback_data": f"rm:{index}"}],
+        [{"text": "Удалить", "callback_data": f"rm:{key}"}],
         [{"text": "← К списку", "callback_data": "list"}],
     ]
 
 
-def confirm_keyboard(action: str, index: int) -> list[list[dict[str, str]]]:
+def confirm_keyboard(action: str, key: str) -> list[list[dict[str, str]]]:
     """Второе нажатие для опасного действия.
 
     Отдельным экраном, а не всплывающим вопросом: удаление профиля и
@@ -219,8 +292,8 @@ def confirm_keyboard(action: str, index: int) -> list[list[dict[str, str]]]:
     человеку доступа.
     """
     return [
-        [{"text": "Да, точно", "callback_data": f"{action}!:{index}"}],
-        [{"text": "Отмена", "callback_data": f"peer:{index}"}],
+        [{"text": "Да, точно", "callback_data": f"{action}!:{key}"}],
+        [{"text": "Отмена", "callback_data": f"peer:{key}"}],
     ]
 
 

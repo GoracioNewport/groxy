@@ -11,9 +11,10 @@ handshake дают пару сообщений «сломалось / почин
 перевыпускать все действующие алерты заново: после падения человек получил бы
 десяток сообщений о том, что уже знает, и ни одного нового.
 
-Молчание про клиентов сведено в один алерт, а не в тридцать шесть: профилей
-много, они замолкают пачками после отпуска или смены телефона, и по сообщению
-на каждого — это способ научить владельца не читать бота.
+Про молчащих клиентов алертов нет. Профиль, который месяц не подключался, —
+не поломка, которую надо чинить, а сведения: суточное «всё ещё молчат» о
+людях в отпуске учило владельца не читать бота. Давность каждого профиля
+видна в списке «Профили», отсортированном по последнему подключению.
 """
 
 from __future__ import annotations
@@ -34,6 +35,10 @@ CREATE TABLE IF NOT EXISTS alerts (
 );
 """
 
+# Ключи правил, которые убраны из evaluate. Строки с ними могли остаться в базе
+# действующими, и при старте их надо стереть молча.
+RETIRED_KEYS = ("clients_silent",)
+
 
 @dataclass(frozen=True)
 class Thresholds:
@@ -45,7 +50,6 @@ class Thresholds:
     # Нагрузка на ядро. Двойка — это очередь вдвое длиннее числа ядер, то
     # есть узел не справляется, а не «занят».
     load_per_cpu: float = 2.0
-    client_silent_days: int = 30
     # Занятость таблицы соединений на портале. Через него идёт весь зарубежный
     # трафик парка, и упереться в потолок здесь реальнее, чем в процессор:
     # на nether ядро вывело из 960 МБ памяти значение 8192.
@@ -72,7 +76,6 @@ class Thresholds:
             disk_used_fraction=num("GROXY_ALERT_DISK", 0.85),
             memory_used_fraction=num("GROXY_ALERT_MEMORY", 0.90),
             load_per_cpu=num("GROXY_ALERT_LOAD", 2.0),
-            client_silent_days=num("GROXY_ALERT_SILENT_DAYS", 30),
             conntrack_used_fraction=num("GROXY_ALERT_CONNTRACK", 0.80),
             settle_seconds=num("GROXY_ALERT_SETTLE", 180),
             remind_seconds=num("GROXY_ALERT_REMIND", 86400),
@@ -185,25 +188,6 @@ def evaluate(
     if portal is not None:
         found.extend(_portal_conditions(portal, thresholds))
 
-    silent_cutoff = now - thresholds.client_silent_days * 86400
-    # «Ни разу не подключался» сюда не входит: это обычно свежий профиль,
-    # который человеку ещё не поставили, а не потерянный доступ.
-    silent = [
-        c
-        for c in snapshot.clients
-        if c.latest_handshake and c.latest_handshake < silent_cutoff
-    ]
-    if silent:
-        names = ", ".join(sorted(c.name for c in silent)[:5])
-        more = f" и ещё {len(silent) - 5}" if len(silent) > 5 else ""
-        found.append(
-            Condition(
-                "clients_silent",
-                f"Молчат дольше {thresholds.client_silent_days} дней: "
-                f"{len(silent)} — {names}{more}.",
-            )
-        )
-
     return found
 
 
@@ -269,6 +253,11 @@ class AlertState:
     def __init__(self, db: sqlite3.Connection) -> None:
         self._db = db
         self._db.executescript(SCHEMA)
+        # Тихо, без «снова в норме»: условие не починилось, его перестали
+        # проверять. reconcile принял бы исчезнувший ключ за восстановление.
+        self._db.executemany(
+            "DELETE FROM alerts WHERE key = ?", [(k,) for k in RETIRED_KEYS]
+        )
 
     def reconcile(
         self, conditions: list[Condition], thresholds: Thresholds, now: int
