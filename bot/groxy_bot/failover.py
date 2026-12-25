@@ -212,6 +212,7 @@ class Failover:
             self._standby(current.tunnel_portal_ip)
         self._set("last_switch_at", int(time.time()))
         self._clear("unhealthy_since")
+        self._clear("data_doubted")
         self._clear("switched_from")
         self._clear("return_offered")
 
@@ -348,11 +349,17 @@ class Failover:
 
         age = now - snapshot.portal.latest_handshake if snapshot.portal.latest_handshake else None
         healthy = age is not None and age <= policy.unhealthy_after_seconds
+        doubted = False
         if healthy and self._get("data_doubted") == snapshot.portal.name:
             # Подбор порта мог добыть handshake без данных. Верить возрасту
             # handshake после этого нельзя: он обновлялся бы вечно, отменяя
-            # уход с мёртвого туннеля.
-            healthy = self.tunnel_works(0)
+            # уход с мёртвого туннеля. Но и reporter один не судья — его может
+            # не быть вовсе, — поэтому его молчание перепроверяет repick-port:
+            # тот сначала пингует портал через сам туннель.
+            doubted = not self.tunnel_works(0)
+            healthy = not doubted
+            if healthy:
+                self._clear("data_doubted")
 
         if healthy:
             if self._int("unhealthy_since") is not None:
@@ -368,9 +375,9 @@ class Failover:
                 snapshot.portal.name,
                 "никогда" if age is None else f"{age} с",
             )
-        repaired = self._try_repick(snapshot.portal.name, now)
-        if repaired or since is None:
-            return repaired
+        works, message = self._try_repick(snapshot.portal.name, now, force=doubted)
+        if works or since is None:
+            return message
 
         if now - since < policy.switch_after_seconds:
             return None
@@ -396,8 +403,13 @@ class Failover:
         ):
             self._clear(key)
 
-    def _try_repick(self, name: str, now: int) -> str | None:
-        """Подобрать другой порт до того же портала. Текст — если помогло.
+    def _try_repick(
+        self, name: str, now: int, force: bool = False
+    ) -> tuple[bool, str | None]:
+        """Подобрать другой порт до того же портала.
+
+        Возвращает, работает ли туннель, и текст для владельца, если его
+        пришлось чинить. `force` не ждёт срока следующей попытки.
 
         Срок следующей попытки у каждого портала свой: подбор, потраченный на
         прежний портал, не должен оставлять без починки новый.
@@ -407,27 +419,28 @@ class Failover:
         """
         key = f"repick_after:{name}"
         after = self._int(key)
-        if after is not None and now < after:
-            return None
+        if after is not None and now < after and not force:
+            return False, None
         try:
             port = self._groxy.repick_port()
         except cli.CliError as exc:
             log.warning("подбор порта до %s не помог: %s", name, exc)
             if exc.busy:
-                return None  # не попытка: просто не дождались блокировки
+                return False, None  # не попытка: не дождались блокировки
             wait = self._policy.repick_cooldown_seconds
             if exc.no_path:
                 wait = self._policy.repick_retry_seconds
                 self._set("data_doubted", name)
             self._set(key, now + wait)
-            return None
+            return False, None
         if port is None:
             log.info("туннель до %s отвечает, порт не трогаю", name)
-            return None
+            self._recovered()
+            return True, None
         self._set(key, now + self._policy.repick_cooldown_seconds)
         self._recovered()
         log.warning("туннель до %s восстановлен на порту %d", name, port)
-        return f"🔧 Туннель до {name} пропал, восстановил на другом порту ({port})."
+        return True, f"🔧 Туннель до {name} пропал, восстановил на другом порту ({port})."
 
     def _switch_away(
         self, snapshot: cli.Snapshot, now: int, age: int | None

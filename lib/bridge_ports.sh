@@ -252,6 +252,11 @@ bridge_repick_port() {
         fi
         sleep 0.3
     done
+    # Сохранённый порт пробуется первым. Раз данных он не несёт, следующий
+    # подбор не должен снова начинать с него.
+    if [[ "$(_portal_saved_port "${name}")" == "${port}" ]]; then
+        rm -f "${cfg_dir}/portals/${name}/listen-port"
+    fi
     die_code "${GROXY_EXIT_NO_PATH}" \
         "port ${port} got a handshake, but wg1 still carries no data"
 }

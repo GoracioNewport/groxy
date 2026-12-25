@@ -362,6 +362,25 @@ f.evaluate(snapshot(NOW + 50), NOW + 60)
 check("данные пошли — отсчёт снят", None, f._int("unhealthy_since"))
 check("и доверие вернулось", None, f._get("data_doubted"))
 
+print("== reporter молчит, а туннель работает: не уходим ==")
+groxy = FakeGroxy()
+f = make(groxy)
+f.tunnel_works = lambda since: False
+f.evaluate(snapshot(NOW - 400), NOW)
+groxy.repick = "alive"
+got = [f.evaluate(snapshot(NOW + m * 60 - 10), NOW + m * 60) for m in range(1, 30)]
+check("не переключились", [], groxy.switched)
+check("ложных тревог нет", [None] * 29, got)
+check("сомнение снято", None, f._get("data_doubted"))
+
+print("== ручное переключение снимает старые сомнения ==")
+groxy = FakeGroxy()
+f = make(groxy)
+f.evaluate(snapshot(NOW - 400), NOW)
+check("сомнение было", "nether", f._get("data_doubted"))
+f.announce_manual_switch("sweden")
+check("и снято", None, f._get("data_doubted"))
+
 print("== подбор не помог: дальше как раньше ==")
 groxy = FakeGroxy()
 f = make(groxy)
@@ -375,7 +394,7 @@ print("== туннель оказался жив ==")
 groxy = FakeGroxy(repick="alive")
 f = make(groxy)
 check("молчим", None, f.evaluate(snapshot(NOW - 400), NOW))
-check("отсчёт продолжается", NOW, f._int("unhealthy_since"))
+check("отсчёт снят: данные идут", None, f._int("unhealthy_since"))
 
 print("== старый sudoers: подбор запрещён, переключение работает ==")
 groxy = FakeGroxy(repick=CliError("sudo отказал", 1, ""))

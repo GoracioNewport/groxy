@@ -137,6 +137,8 @@ check "рабочий порт запомнен" "$(port_now)" "$(cat "${GROXY_D
 echo "== данные пошли после неудачного подбора: порт всё равно запомнен =="
 isp "${P1}" 'udp dport 51901 @th,64,8 4 drop'
 groxy repick-port >/dev/null; check "код 12" 12 $?
+groxy repick-port >/dev/null
+check "порт без данных больше не первый" 1 "$([[ -e "${GROXY_DIR}/bridge/portals/alpha/listen-port" ]]; echo $?)"
 isp "${P1}" ''
 check "туннель жив" alive "$(groxy repick-port)"
 check "порт запомнен" "$(port_now)" "$(cat "${GROXY_DIR}/bridge/portals/alpha/listen-port")"
