@@ -1,0 +1,60 @@
+[Unit]
+Description=groxy — Xray как классификатор трафика клиентов
+After=network-online.target wg-quick@wg0.service
+Wants=network-online.target
+
+# Падение Xray останавливает ВЕСЬ TCP и UDP клиентов — в отличие от dnsmasq,
+# падение которого лишь ухудшает классификацию. Поэтому перезапуск без потолка
+# попыток: лучше бесконечно пытаться подняться, чем сдаться и оставить парк
+# без сети до прихода человека.
+#
+# Секция именно [Unit]. В [Service] этот ключ systemd на Debian 12 не знает и
+# молча игнорирует — то есть защита не работала бы, а предупреждение видно
+# только в `systemd-analyze verify`.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/xray run -config /usr/local/etc/xray/config.json
+Environment=XRAY_LOCATION_ASSET=/usr/local/share/xray
+Restart=always
+RestartSec=5s
+
+# Правила перехвата живут ровно столько же, сколько служба. Иначе после
+# перезагрузки узла их никто не восстановил бы до следующего `apply`, и
+# классификатор молча выродился бы в прежнюю классификацию по меткам — а
+# тревога на живость при этом молчит, потому что Xray-то работает.
+#
+# Снятие в ExecStopPost так же важно: остановленный Xray с оставшимися
+# правилами означает, что весь TCP и UDP клиентов уходит в мёртвый сокет.
+# Так падение из «классифицируем хуже» превращается в «сети нет».
+ExecStartPost=/opt/groxy/groxy bridge xray-rules up
+ExecStopPost=/opt/groxy/groxy bridge xray-rules down
+
+# От root, и это не лень. TPROXY требует IP_TRANSPARENT на слушающем сокете,
+# а исходящие соединения ставят SO_MARK, чтобы попасть в таблицу vpn2, — и то
+# и другое закрыто для непривилегированного процесса. Тот же SO_MARK у бота
+# отвечал EPERM, поэтому бот ходит наружу привязкой к устройству; здесь так
+# нельзя: устройство выбирается на каждое соединение отдельно.
+#
+# Взамен закрыто всё, что можно закрыть, не отняв этих двух прав.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+
+# Свой каталог под журнал решений: ProtectSystem=strict делает /var/log
+# доступным только на чтение, и без этой строки Xray не стартует вовсе с
+# «read-only file system». Поймано на обкатке — то же семейство ошибок, что
+# и с блокировкой у бота: песочница юнита действует на всё, что он открывает.
+LogsDirectory=groxy-xray
+LogsDirectoryMode=0750
+
+[Install]
+WantedBy=multi-user.target
