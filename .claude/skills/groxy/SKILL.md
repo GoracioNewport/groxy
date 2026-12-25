@@ -105,7 +105,8 @@ When the user wants a backup portal:
 3. Move the profile to the bridge.
 4. On the bridge: `bridge add-portal <portal-alias> --profile=/root/<file>` — registers without switching. Capture the printed bridge pubkey.
 5. On the new portal: `portal accept-bridge <bridge-name> --pubkey=<pubkey>`.
-6. To switch active: `bridge use-portal <portal-alias>` on the bridge. Handshake converges in ~25s; client wg0 sessions are unaffected.
+6. To switch active: `bridge use-portal <portal-alias>` on the bridge. It first tests the tunnel on a side interface and refuses with exit code 12 (nothing changed) if the portal answers from no source port; `--force` overrides. Client wg0 sessions are unaffected.
+7. Tunnel to the active portal is dead but the portal host is alive: `bridge repick-port` looks for a source port that still gets through (some networks drop a portal's address on one of the bridge's uplinks only) and moves the live wg1 to it without a restart. `bridge probe-portal <alias>` checks an inactive portal without switching.
 
 ### Whitelist tweaks
 

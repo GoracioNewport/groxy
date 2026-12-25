@@ -74,6 +74,16 @@ bridge_render_wg1_conf() {
     local private_key
     private_key=$(<"${cfg_dir}/private.key")
 
+    # Порт, подобранный под этот портал (lib/bridge_ports.sh). Ставится через
+    # PostUp, а не полем ListenPort, намеренно: занятый порт в ListenPort не
+    # даёт интерфейсу подняться вовсе, и все клиенты остаются без зарубежного
+    # трафика. А занять его может Xray, который держит сокеты на портах, куда
+    # ходят клиенты. Здесь неудача значит лишь «остались на случайном порту».
+    local saved_port port_line=''
+    saved_port=$(_portal_saved_port "${portal_name}")
+    [[ -z "${saved_port}" ]] || port_line="
+PostUp = wg set %i listen-port ${saved_port} || true"
+
     write_atomic "${GROXY_RENDER_DIR:-${GROXY_WG_DIR}}/wg1.conf" 600 <<EOF
 # Managed by groxy ${GROXY_VERSION}. Do not edit by hand —
 # changes will be overwritten on next 'groxy apply'.
@@ -82,7 +92,8 @@ bridge_render_wg1_conf() {
 [Interface]
 PrivateKey = ${private_key}
 Address = ${TUNNEL_BRIDGE_IP}/32
-Table = off
+Table = off${port_line:+
+${port_line}}
 
 PostUp = ip rule add fwmark 0x1 lookup vpn2 priority 100
 PostUp = ip route add default dev %i table vpn2

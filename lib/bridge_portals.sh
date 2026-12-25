@@ -153,17 +153,23 @@ _bridge_list_portals_json() {
     printf ']\n'
 }
 
-# `groxy bridge use-portal <name>`. Switches active portal: updates
+# `groxy bridge use-portal <name> [--force]`. Switches active portal: updates
 # current-portal, re-renders wg1.conf, restarts wg-quick@wg1. Clients on
 # wg0 are unaffected (their tunnel terminates at wg0, not wg1).
+#
+# Сначала туннель проверяется в стороне от wg1 (lib/bridge_ports.sh). Если
+# портал не ответил ни с одного порта, команда выходит с кодом 12, ничего не
+# тронув: 06.12 слепое переключение на такой портал оставило сорок клиентов без
+# зарубежного трафика. --force переключает всё равно.
 bridge_use_portal() {
     require_root
     # Held for the whole switch: the failover monitor calls this on its own
     # schedule, so it can collide with a hand-run command at any moment.
     acquire_state_lock
-    local arg name=''
+    local arg name='' force=0
     for arg in "$@"; do
         case "${arg}" in
+            --force) force=1 ;;
             --*) die "bridge use-portal: unknown flag '${arg}'" ;;
             *)
                 [[ -z "${name}" ]] || die "bridge use-portal: extra argument '${arg}'"
@@ -171,7 +177,7 @@ bridge_use_portal() {
                 ;;
         esac
     done
-    [[ -n "${name}" ]] || die "usage: groxy bridge use-portal <name>"
+    [[ -n "${name}" ]] || die "usage: groxy bridge use-portal <name> [--force]"
     validate_peer_name "${name}"
 
     local cfg_dir="${GROXY_DIR}/bridge"
@@ -184,6 +190,20 @@ bridge_use_portal() {
         log "portal '${name}' is already active; no-op"
         return 0
     fi
+
+    local port rc=0
+    port=$(_scout_port "${name}") || rc=$?
+    case "${rc}" in
+        0) _portal_save_port "${name}" "${port}" ;;
+        1)
+            (( force )) || die_code "${GROXY_EXIT_NO_PATH}" \
+                "portal '${name}' does not answer from any port; staying on '${current:-(none)}' (--force to switch anyway)"
+            log "warning: portal '${name}' does not answer — switching anyway (--force)"
+            ;;
+        # Сломалась сама проверка. Это не повод отказывать в переключении:
+        # до неё команда жила без проверки вовсе.
+        *) log "warning: port check failed to run — switching without it" ;;
+    esac
 
     write_atomic "${cfg_dir}/current-portal" 644 <<<"${name}"
     log "switched active portal: ${current:-(none)} → ${name}"

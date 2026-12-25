@@ -4,7 +4,13 @@
 который берёт общую блокировку, перерендеривает `wg1.conf` и перезапускает
 интерфейс. Бот только решает, когда его позвать.
 
-Три решения определяют устройство.
+Четыре решения определяют устройство.
+
+**Сначала чинится порт, потом меняется портал.** Адрес портала могут резать на
+одном из аплинков бриджа, а аплинк зависит от порта отправителя: 25.12 с
+четверти портов nether работал полностью. Смена порта не перезапускает `wg1` и
+оставляет клиентов на их портале, поэтому она пробуется первой — один раз на
+обрыв. Не помогла — дальше всё как раньше.
 
 **Переключение стоит всем клиентам нескольких секунд зарубежного трафика.**
 Поэтому оно не происходит по одной неудачной проверке: портал должен быть
@@ -66,6 +72,12 @@ class FailoverPolicy:
     # заработал, прежде чем вернуть прежний. WireGuard с keepalive сходится за
     # секунды; запас — на медленный первый ответ reporter'а.
     confirm_seconds: int = 45
+    # Не подбирать порт чаще. Если найденный порт тут же умер, дело не в нём,
+    # и пора уходить на другой портал, а не перебирать дальше.
+    repick_cooldown_seconds: int = 900
+    # Как часто проверять туннелем портал, с которого пришлось уйти. Проверка
+    # мёртвого занимает до полуминуты, и всё это время бот не отвечает.
+    return_probe_seconds: int = 900
 
     @classmethod
     def from_env(cls) -> "FailoverPolicy":
@@ -200,6 +212,15 @@ class Failover:
         self._clear("switched_from")
         self._clear("return_offered")
 
+    def _snapshot_state(self) -> dict[str, str]:
+        rows = self._db.execute("SELECT key, value FROM failover").fetchall()
+        return {row["key"]: row["value"] for row in rows}
+
+    def _restore_state(self, state: dict[str, str]) -> None:
+        self._db.execute("DELETE FROM failover")
+        for key, value in state.items():
+            self._set(key, value)
+
     def tunnel_works(self, since: int) -> bool:
         """Ходят ли данные до активного портала прямо сейчас.
 
@@ -253,11 +274,19 @@ class Failover:
             portals = ()
         previous = next((p.name for p in portals if p.active), None)
 
+        before = self._snapshot_state()
         self.announce_manual_switch(target)
         started = int(time.time()) - 5
         try:
             self._groxy.use_portal(target)
         except cli.CliError as exc:
+            if exc.no_path:
+                # Переключения не было, значит и следов от него быть не
+                # должно: ни паузы от мотания, ни забытого «откуда ушли».
+                self._restore_state(before)
+                log.warning("до %s туннель не проходит, остаёмся", target)
+                stay = f" Остался на «{previous}», связь не прерывалась." if previous else ""
+                return f"⚠️ «{target}» не отвечает ни с одного порта.{stay}"
             log.error("ручное переключение не удалось: %s", exc)
             return f"🚨 Переключиться на «{target}» не удалось: {exc}"
 
@@ -273,7 +302,8 @@ class Failover:
 
         log.warning("туннель до %s не заработал, возвращаю %s", target, previous)
         try:
-            self._groxy.use_portal(previous)
+            # force: мы уже на неработающем портале, отказ оставил бы на нём.
+            self._groxy.use_portal(previous, force=True)
         except cli.CliError as exc:
             log.error("возврат не удался: %s", exc)
             return (
@@ -324,7 +354,7 @@ class Failover:
                 snapshot.portal.name,
                 "никогда" if age is None else f"{age} с",
             )
-            return None
+            return self._try_repick(snapshot.portal.name, now)
 
         if now - since < policy.switch_after_seconds:
             return None
@@ -338,6 +368,29 @@ class Failover:
             return None
 
         return self._switch_away(snapshot, now, age)
+
+    def _try_repick(self, name: str, now: int) -> str | None:
+        """Подобрать другой порт до того же портала. Текст — если помогло.
+
+        Неудача не сообщается: отсчёт до переключения уже идёт, и человек
+        получит одно сообщение с итогом, а не два с промежуточными.
+        """
+        last = self._int("last_repick_at")
+        if last is not None and now - last < self._policy.repick_cooldown_seconds:
+            log.info("порт подбирали %d мин назад, второй раз не пробую", (now - last) // 60)
+            return None
+        self._set("last_repick_at", now)
+        try:
+            port = self._groxy.repick_port()
+        except cli.CliError as exc:
+            log.warning("подбор порта до %s не помог: %s", name, exc)
+            return None
+        if port is None:
+            log.info("туннель до %s отвечает, порт не трогаю", name)
+            return None
+        self._clear("unhealthy_since")
+        log.warning("туннель до %s восстановлен на порту %d", name, port)
+        return f"🔧 Туннель до {name} пропал, восстановил на другом порту ({port})."
 
     def _switch_away(
         self, snapshot: cli.Snapshot, now: int, age: int | None
@@ -371,24 +424,41 @@ class Failover:
             return None
         self._clear("no_alive_reported")
 
-        target = alive[0]
         # Предупреждаем прежний портал до переключения, пока туннель до него
         # ещё может работать.
         if snapshot.portal and snapshot.portal.tunnel_address:
             self._standby(snapshot.portal.tunnel_address)
 
-        log.warning("переключаюсь с %s на %s", current, target.name)
-        try:
-            self._groxy.use_portal(target.name)
-        except cli.CliError as exc:
-            log.error("переключение не удалось: %s", exc)
-            return (
-                f"🚨 {current} не отвечает, переключение на {target.name} "
-                f"не удалось: {exc}"
-            )
+        target = None
+        for candidate in alive:
+            log.warning("переключаюсь с %s на %s", current, candidate.name)
+            try:
+                self._groxy.use_portal(candidate.name)
+            except cli.CliError as exc:
+                if exc.no_path:
+                    log.warning("до %s туннель не проходит", candidate.name)
+                    continue
+                log.error("переключение не удалось: %s", exc)
+                return (
+                    f"🚨 {current} не отвечает, переключение на {candidate.name} "
+                    f"не удалось: {exc}"
+                )
+            target = candidate
+            break
+        if target is None:
+            # Узлы живы, а туннели до них нет. Паузу от мотания не взводим:
+            # переключения не было, и следующий круг обязан попробовать снова.
+            if self._get("no_tunnel_reported") != current:
+                self._set("no_tunnel_reported", current)
+                names = ", ".join(p.name for p in alive)
+                return f"🚨 {current} не отвечает, до запасных туннель не проходит: {names}."
+            return None
+        self._clear("no_tunnel_reported")
 
         self._set("last_switch_at", now)
         self._set("switched_from", current)
+        # Только что убедились, что он молчит; первая проверка — позже.
+        self._set("return_probed_at", now)
         self._clear("unhealthy_since")
         self._clear("return_offered")
 
@@ -415,10 +485,20 @@ class Failover:
         if not self.probe_public(match.endpoint):
             return None
 
+        # Проба выше — одно TCP-соединение, и сама по себе она врёт: 03.12 и
+        # 15.12 «снова отвечает» приходило о портале, до которого туннель не
+        # вставал. Поэтому перед сообщением проверяется сам туннель.
+        last = self._int("return_probed_at")
+        if last is not None and now - last < self._policy.return_probe_seconds:
+            return None
+        self._set("return_probed_at", now)
+        try:
+            self._groxy.probe_portal(previous)
+        except cli.CliError as exc:
+            log.info("%s отвечает по TCP, но туннель не проверен: %s", previous, exc)
+            return None
+
         self._set("return_offered", previous)
         active = snapshot.portal.name if snapshot.portal else "?"
-        # Проба — TCP до узла, туннель она не проверяет: 03.12 nether «ожил»
-        # так, хотя UDP до него не доходил. Возврат кнопкой это переживёт —
-        # switch_manually проверит туннель и при неудаче вернёт как было.
-        return f"ℹ️ {previous} снова отвечает (узел, туннель не проверен). Активен {active}."
+        return f"ℹ️ {previous} снова отвечает, туннель проверен. Активен {active}."
 

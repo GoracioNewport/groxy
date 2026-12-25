@@ -158,7 +158,9 @@ curl https://api.ipify.org       # должен показать ЗАРУБЕЖ�
 |---|---|
 | `groxy bridge add-portal <name> --profile=<file>` | Импорт второго portal-профиля без переключения активного |
 | `groxy bridge list-portals` | Все известные portal'ы, активный отмечен `*` |
-| `groxy bridge use-portal <name>` | Переключить активный portal (regen wg1.conf + restart wg-quick@wg1). Прозрачно для клиентских wg0-сессий |
+| `groxy bridge use-portal <name> [--force]` | Проверить туннель до portal'а в стороне от wg1, подобрать рабочий порт и переключиться (regen wg1.conf + restart wg-quick@wg1). Прозрачно для клиентских wg0-сессий. Portal не ответил — код 12, активный не меняется; `--force` переключает всё равно |
+| `groxy bridge probe-portal <name>` | Только проверить туннель до неактивного portal'а и напечатать рабочий порт |
+| `groxy bridge repick-port` | Туннель молчит: найти другой исходящий порт и пересадить на него wg1 без перезапуска |
 | `groxy bridge remove-portal <name> [--yes]` | Удаление. Отказ если portal активный |
 
 ### Bridge-сторона: whitelist & GeoIP

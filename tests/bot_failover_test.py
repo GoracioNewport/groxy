@@ -11,7 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bot"))
 
-from groxy_bot.cli import CliError, PortalInfo, PortalLink, Snapshot  # noqa: E402
+from groxy_bot.cli import EXIT_NO_PATH, CliError, PortalInfo, PortalLink, Snapshot  # noqa: E402
 from groxy_bot.failover import Failover, FailoverPolicy  # noqa: E402
 
 NOW = 1_800_000_000
@@ -48,21 +48,40 @@ def snapshot(handshake, name="nether"):
 
 
 class FakeGroxy:
-    def __init__(self, portals=None, fail_switch=False):
+    def __init__(self, portals=None, fail_switch=False, repick=None, deaf=()):
         self.portals = portals if portals is not None else [
             PortalInfo("nether", True, "198.51.100.10", 51901, "10.77.77.1"),
             PortalInfo("sweden", False, "203.0.113.20", 51902, "10.77.77.1"),
         ]
         self.switched = []
         self.fail_switch = fail_switch
+        # Чем кончается подбор порта: число, None (туннель жив) или ошибка.
+        # По умолчанию рабочего порта нет — как при честно упавшем портале.
+        self.repick = CliError("нет порта", EXIT_NO_PATH, "") if repick is None else repick
+        self.repicked = 0
+        self.deaf = set(deaf)  # порталы, до которых туннель не проходит
+        self.probed = []
 
     def list_portals(self):
         return tuple(self.portals)
 
-    def use_portal(self, name):
+    def use_portal(self, name, force=False):
         if self.fail_switch:
             raise CliError("не вышло", 1, "")
+        if name in self.deaf and not force:
+            raise CliError("нет пути", EXIT_NO_PATH, "")
         self.switched.append(name)
+
+    def probe_portal(self, name):
+        self.probed.append(name)
+        if name in self.deaf:
+            raise CliError("нет пути", EXIT_NO_PATH, "")
+
+    def repick_port(self):
+        self.repicked += 1
+        if isinstance(self.repick, Exception):
+            raise self.repick
+        return None if self.repick == "alive" else self.repick
 
 
 def make(groxy=None, alive=True, policy=POLICY):
@@ -156,6 +175,9 @@ f = make(groxy)
 f.evaluate(snapshot(NOW - 400), NOW)
 f.evaluate(snapshot(NOW - 600), NOW + POLICY.switch_after_seconds)
 after = NOW + POLICY.switch_after_seconds + 10
+check("сразу после ухода не проверяем", None, f.evaluate(snapshot(after - 10, name="sweden"), after))
+check("и туннелем не дёргаем", [], groxy.probed)
+after = NOW + POLICY.switch_after_seconds + POLICY.return_probe_seconds
 message = f.evaluate(snapshot(after - 10, name="sweden"), after)
 check("предложено вернуться", True, message is not None and "снова отвечает" in message)
 check("сказано, что активно сейчас", True, "sweden" in message)
@@ -205,8 +227,8 @@ class StatsGroxy(FakeGroxy):
         self.working = set(working)
         self.active = "sweden"
 
-    def use_portal(self, name):
-        super().use_portal(name)
+    def use_portal(self, name, force=False):
+        super().use_portal(name, force)
         self.active = name
 
     def list_portals(self):
@@ -272,6 +294,104 @@ def reporter(address, port, path, device=None, timeout=None):
 fo.net.get_json = reporter
 message = f.switch_manually("nether")
 check("вернули прежний", ["nether", "sweden"], groxy.switched)
+
+print("== порт перестал проходить: чиним, а не уходим ==")
+# 25.12: адрес nether резали на одном аплинке из двух. Клиенты девять минут
+# сидели без зарубежного трафика, хотя с соседнего порта туннель работал.
+groxy = FakeGroxy(repick=24123)
+f = make(groxy)
+message = f.evaluate(snapshot(NOW - 400), NOW)
+check("порт подобран в первый же круг", 1, groxy.repicked)
+check("назван портал и порт", True, "nether" in message and "24123" in message)
+check("портал не меняли", [], groxy.switched)
+check("отсчёт до переключения снят", None, f._int("unhealthy_since"))
+
+print("== найденный порт тут же умер ==")
+later = NOW + 300
+check("второй раз не подбираем", None, f.evaluate(snapshot(later - 400), later))
+check("подбор был один", 1, groxy.repicked)
+f.evaluate(snapshot(later - 600), later + POLICY.switch_after_seconds)
+check("ушли на запасной", ["sweden"], groxy.switched)
+much_later = NOW + POLICY.repick_cooldown_seconds + 1
+f.evaluate(snapshot(much_later - 400), much_later)
+check("после паузы подбор снова разрешён", 2, groxy.repicked)
+
+print("== подбор не помог: дальше как раньше ==")
+groxy = FakeGroxy()
+f = make(groxy)
+check("промежуточного сообщения нет", None, f.evaluate(snapshot(NOW - 400), NOW))
+f.evaluate(snapshot(NOW - 500), NOW + 60)
+check("подбор один на обрыв", 1, groxy.repicked)
+f.evaluate(snapshot(NOW - 600), NOW + POLICY.switch_after_seconds)
+check("переключились в срок", ["sweden"], groxy.switched)
+
+print("== туннель оказался жив ==")
+groxy = FakeGroxy(repick="alive")
+f = make(groxy)
+check("молчим", None, f.evaluate(snapshot(NOW - 400), NOW))
+check("отсчёт продолжается", NOW, f._int("unhealthy_since"))
+
+print("== старый sudoers: подбор запрещён, переключение работает ==")
+groxy = FakeGroxy(repick=CliError("sudo отказал", 1, ""))
+f = make(groxy)
+f.evaluate(snapshot(NOW - 400), NOW)
+f.evaluate(snapshot(NOW - 600), NOW + POLICY.switch_after_seconds)
+check("переключились", ["sweden"], groxy.switched)
+
+print("== запасной жив, но туннель до него не проходит ==")
+groxy = FakeGroxy(deaf={"sweden"})
+f = make(groxy)
+f.evaluate(snapshot(NOW - 400), NOW)
+t = NOW + POLICY.switch_after_seconds
+message = f.evaluate(snapshot(NOW - 600), t)
+check("не переключились", [], groxy.switched)
+check("сказано почему", True, message is not None and "туннель не проходит" in message)
+check("повторно не сообщаем", None, f.evaluate(snapshot(NOW - 700), t + 60))
+groxy.deaf.clear()
+f.evaluate(snapshot(NOW - 800), t + 120)
+check("ожил — ушли сразу, пауза не мешает", ["sweden"], groxy.switched)
+
+print("== из двух запасных берём тот, до которого есть туннель ==")
+groxy = FakeGroxy(
+    portals=[
+        PortalInfo("nether", True, "192.0.2.6", 51901, "10.77.77.1"),
+        PortalInfo("norway", False, "192.0.2.7", 51902, "10.77.77.1"),
+        PortalInfo("sweden", False, "192.0.2.8", 51902, "10.77.77.1"),
+    ],
+    deaf={"norway"},
+)
+f = make(groxy)
+f.evaluate(snapshot(NOW - 400), NOW)
+f.evaluate(snapshot(NOW - 600), NOW + POLICY.switch_after_seconds)
+check("взяли второй", ["sweden"], groxy.switched)
+
+print("== кнопка на глухой портал: клиентов не трогаем ==")
+groxy = StatsGroxy(working={"sweden"}, deaf={"nether"})
+f = make_manual(groxy)
+f._set("switched_from", "nether")
+f._set("last_switch_at", 12345)
+message = f.switch_manually("nether")
+check("переключений не было вовсе", [], groxy.switched)
+check("сказано, где остались", True, "Остался на «sweden»" in message)
+check("одной строкой", 1, len(message.strip().splitlines()))
+check("пауза прежняя", 12345, f._int("last_switch_at"))
+check("помним, откуда ушли", "nether", f._get("switched_from"))
+
+print("== «снова отвечает» только после проверки туннеля ==")
+# 03.12, 15.12 и 25.12 сообщение приходило по одной удачной TCP-пробе.
+groxy = FakeGroxy()
+f = make(groxy)
+f.evaluate(snapshot(NOW - 400), NOW)
+f.evaluate(snapshot(NOW - 600), NOW + POLICY.switch_after_seconds)
+groxy.deaf.add("nether")
+t = NOW + POLICY.switch_after_seconds + POLICY.return_probe_seconds
+check("TCP есть, туннеля нет — молчим", None, f.evaluate(snapshot(t - 10, name="sweden"), t))
+f.evaluate(snapshot(t + 50, name="sweden"), t + 60)
+check("проверяем не каждый круг", 1, len(groxy.probed))
+groxy.deaf.clear()
+t += POLICY.return_probe_seconds
+message = f.evaluate(snapshot(t - 10, name="sweden"), t)
+check("туннель есть — сообщили", True, message is not None and "туннель проверен" in message)
 
 print()
 print(f"прошло: {passed}, упало: {failed}")

@@ -39,6 +39,8 @@ source "${LIB_DIR}/bridge_geoip.sh"
 source "${LIB_DIR}/bridge_settings.sh"
 # shellcheck source=lib/bridge_portals.sh
 source "${LIB_DIR}/bridge_portals.sh"
+# shellcheck source=lib/bridge_ports.sh
+source "${LIB_DIR}/bridge_ports.sh"
 # shellcheck source=lib/bridge_xray.sh
 source "${LIB_DIR}/bridge_xray.sh"
 # shellcheck source=lib/status.sh
@@ -98,7 +100,13 @@ Usage: groxy bridge <subcommand> [args...]
 
 Subcommands:
   add-portal <portal-name> --profile=<file>         Импортировать portal profile.
-  use-portal <portal-name>                          Переключить активный portal.
+  use-portal <portal-name> [--force]                Проверить туннель до portal'а, подобрать порт
+                                                    и переключиться. Код 12 — portal не ответил,
+                                                    остались на прежнем; --force — всё равно перейти.
+  probe-portal <portal-name>                        Только проверить туннель, не переключаясь.
+                                                    Печатает рабочий порт. Код 12 — не ответил.
+  repick-port                                       Туннель молчит: найти рабочий порт и пересадить
+                                                    на него wg1 без перезапуска. Код 12 — не нашёлся.
   list-portals [--json]                             Показать доступные portal'ы.
   remove-portal <portal-name> [--yes]               Удалить portal profile.
 
@@ -266,6 +274,8 @@ cmd_bridge() {
     case "${sub}" in
         add-portal)      bridge_add_portal "$@" ;;
         use-portal)      bridge_use_portal "$@" ;;
+        probe-portal)    bridge_probe_portal "$@" ;;
+        repick-port)     bridge_repick_port "$@" ;;
         list-portals)    bridge_list_portals "$@" ;;
         remove-portal)   bridge_remove_portal "$@" ;;
         add-client)      bridge_add_client "$@" ;;

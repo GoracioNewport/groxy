@@ -29,7 +29,13 @@ Cmnd_Alias GROXY_BOT_WRITE = \
 # теряют зарубежный трафик на несколько секунд. До Фазы 2 его здесь намеренно
 # не было. Теперь оно нужно — автопереключение без него невозможно, — но
 # отделено, чтобы отзыв был одной строкой, а не разбором общего списка.
+#
+# repick-port меняет порт живого wg1 без перезапуска, probe-portal не трогает
+# wg1 вовсе. Они здесь, потому что без use-portal смысла не имеют и отзываться
+# должны вместе с ним.
 Cmnd_Alias GROXY_BOT_FAILOVER = \
-    /opt/groxy/groxy bridge use-portal *
+    /opt/groxy/groxy bridge use-portal *, \
+    /opt/groxy/groxy bridge probe-portal *, \
+    /opt/groxy/groxy bridge repick-port
 
 groxy-bot ALL=(root) NOPASSWD: GROXY_BOT_READ, GROXY_BOT_WRITE, GROXY_BOT_FAILOVER

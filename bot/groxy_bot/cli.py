@@ -23,6 +23,7 @@ from typing import Any
 # текст меняется, код — контракт.
 EXIT_EXISTS = 10  # имя уже занято
 EXIT_BUSY = 11  # другая операция держит блокировку
+EXIT_NO_PATH = 12  # портал не ответил ни с одного порта
 
 # Бот работает под своим пользователем, а CLI требует root: файлы пиров лежат
 # с правами 600, а `wg show` без root ничего не показывает. Правило в sudoers
@@ -30,6 +31,12 @@ EXIT_BUSY = 11  # другая операция держит блокировк�
 SUDO = "/usr/bin/sudo"
 
 DEFAULT_TIMEOUT = 60.0
+
+# Команды с подбором порта: до тридцати секунд ожидания блокировки, до
+# двадцати пяти на сам подбор и до пятнадцати на подтверждение. Оборвать их
+# по обычному таймауту значило бы получить «состояние неизвестно» на ровном
+# месте — и как раз тогда, когда связи нет.
+PORT_SCAN_TIMEOUT = 120.0
 
 
 class CliError(Exception):
@@ -47,6 +54,11 @@ class CliError(Exception):
     @property
     def busy(self) -> bool:
         return self.returncode == EXIT_BUSY
+
+    @property
+    def no_path(self) -> bool:
+        """Портал проверили, он не ответил. Активный портал не менялся."""
+        return self.returncode == EXIT_NO_PATH
 
 
 @dataclass(frozen=True)
@@ -116,14 +128,15 @@ class Groxy:
         """
         return [] if os.geteuid() == 0 else [SUDO, "-n"]
 
-    def _run(self, args: list[str]) -> str:
+    def _run(self, args: list[str], timeout: float | None = None) -> str:
+        timeout = self._timeout if timeout is None else timeout
         argv = [*self._prefix(), self._binary, "bridge", *args]
         try:
             done = subprocess.run(
                 argv,
                 capture_output=True,
                 text=True,
-                timeout=self._timeout,
+                timeout=timeout,
                 check=False,
             )
         except subprocess.TimeoutExpired as exc:
@@ -131,7 +144,7 @@ class Groxy:
             # дело; повторять её вслепую нельзя, и вызывающий должен об этом
             # узнать отдельным сообщением, а не увидеть обычную ошибку.
             raise CliError(
-                f"команда не ответила за {self._timeout:.0f} с — состояние неизвестно",
+                f"команда не ответила за {timeout:.0f} с — состояние неизвестно",
                 returncode=-1,
                 stderr="",
             ) from exc
@@ -228,14 +241,37 @@ class Groxy:
             for item in data
         )
 
-    def use_portal(self, name: str) -> None:
+    def use_portal(self, name: str, force: bool = False) -> None:
         """Переключает активный портал.
 
         Перезапускает `wg1`, то есть стоит всем клиентам нескольких секунд
         зарубежного трафика. Команда идемпотентна: переключение на уже
         активный портал — не ошибка и не действие.
+
+        Сначала CLI сам проверяет туннель в стороне от `wg1`. Не ответил —
+        CliError с `no_path`, и прежний портал остаётся нетронутым. `force`
+        переключает и на молчащий: нужен там, где хуже уже не будет.
         """
-        self._run(["use-portal", name])
+        args = ["use-portal", name]
+        if force:
+            args.append("--force")
+        self._run(args, timeout=PORT_SCAN_TIMEOUT)
+
+    def probe_portal(self, name: str) -> None:
+        """Проверяет туннель до неактивного портала, ничего не переключая.
+
+        Не ответил — CliError с `no_path`.
+        """
+        self._run(["probe-portal", name], timeout=PORT_SCAN_TIMEOUT)
+
+    def repick_port(self) -> int | None:
+        """Пересаживает `wg1` на порт, с которого активный портал отвечает.
+
+        Возвращает новый порт либо None, если туннель оказался жив и трогать
+        было нечего. Рабочего порта нет — CliError с `no_path`.
+        """
+        out = self._run(["repick-port"], timeout=PORT_SCAN_TIMEOUT).strip()
+        return int(out) if out.isdigit() else None
 
     def remove_client(self, name: str) -> None:
         self._run(["remove-client", name, "--yes"])
