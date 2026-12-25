@@ -86,23 +86,15 @@ print("== отсутствующая метрика не даёт ложной �
 blind = NodeState(None, None, None, None, None, 2, True)
 check("нет метрик — нет тревог по ним", [], keys(evaluate(HEALTHY, blind, T, NOW)))
 
-print("== молчащие клиенты сведены в один алерт ==")
+print("== молчащие клиенты тревоги не дают ==")
+# Месяц без подключения — сведения, а не поломка. Суточное «всё ещё молчат»
+# о людях в отпуске учило не читать бота; давность видна в списке профилей.
 silent = Snapshot(
     NOW,
     HEALTHY.portal,
-    tuple(client(f"c{i}", NOW - 40 * 86400) for i in range(10)),
+    tuple(client(f"c{i}", NOW - 40 * 86400) for i in range(10)) + (client("new", 0),),
 )
-found = evaluate(silent, HEALTHY_NODE, T, NOW)
-check("ровно один алерт на всех", ["clients_silent"], keys(found))
-check("названо число", True, "10" in found[0].text)
-# Тридцать шесть сообщений подряд — способ научить владельца не читать бота.
-check("имена перечислены не все", True, "и ещё 5" in found[0].text)
-
-print("== «ни разу» не считается молчанием ==")
-# Это обычно свежий профиль, который человеку ещё не поставили, а не
-# потерянный доступ.
-fresh = Snapshot(NOW, HEALTHY.portal, (client("new", 0),))
-check("тревоги нет", [], keys(evaluate(fresh, HEALTHY_NODE, T, NOW)))
+check("ни одного условия", [], keys(evaluate(silent, HEALTHY_NODE, T, NOW)))
 
 
 print("== классификатор Xray ==")
@@ -203,6 +195,26 @@ state = make_state()
 state.reconcile(cond, T, NOW)
 problems, recovered = state.reconcile([], T, NOW + 10)
 check("молчание в обе стороны", ([], []), (problems, recovered))
+
+print("== упразднённое правило уходит без «снова в норме» ==")
+# На бридже строка clients_silent лежит действующей. Без чистки при старте
+# reconcile принял бы её исчезновение за восстановление и прислал бы
+# «✅ Снова в норме: Молчат дольше 30 дней…», хотя никто не подключился.
+db = sqlite3.connect(":memory:")
+db.row_factory = sqlite3.Row
+AlertState(db)
+db.execute(
+    "INSERT INTO alerts (key, first_seen, notified_at, detail) VALUES (?, ?, ?, ?)",
+    ("clients_silent", NOW - 6 * 86400, NOW - 3600, "Молчат дольше 30 дней: 3 — a, b, c."),
+)
+db.execute(
+    "INSERT INTO alerts (key, first_seen, notified_at, detail) VALUES (?, ?, ?, ?)",
+    ("disk", NOW - 3600, NOW - 3000, "Диск занят на 99%."),
+)
+restarted = AlertState(db)
+check("строка стёрта", ["disk"], [r["key"] for r in restarted.active()])
+problems, recovered = restarted.reconcile([Condition("disk", "Диск занят на 99%.")], T, NOW)
+check("о ней не сообщено ничего", ([], []), (problems, recovered))
 
 print("== состояние переживает перезапуск ==")
 db = sqlite3.connect(":memory:")

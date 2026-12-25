@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bot"))
 
-from groxy_bot.store import NodeSample, PeerSample, Store  # noqa: E402
+from groxy_bot.store import NodeSample, PeerSample, Store, last_handshakes  # noqa: E402
 
 KEY_A = "AAAAbd5zQCnOi93ftyz9vSyVoV8utlN972Qo3Bix/14="
 KEY_B = "BBBBbd5zQCnOi93ftyz9vSyVoV8utlN972Qo3Bix/14="
@@ -126,7 +126,22 @@ with tempfile.TemporaryDirectory() as tmp:
     store.record(2_000_060, [peer(KEY_B, "beta", 3, 3)], EMPTY_NODE)
     check("дубля строк не появилось", 2, len(store.peer_history(KEY_B, since=0)))
 
+    print("== последний handshake переживает обнуление в ядре ==")
+    # После подъёма wg0 ядро отдаёт ноль, а история помнит, когда клиент
+    # был на связи. Иначе список по давности считал бы его «ни разу».
+    store.record(2_000_120, [peer(KEY_A, "alpha-new", 1, 1, handshake=2_000_100)], EMPTY_NODE)
+    store.record(2_000_180, [peer(KEY_A, "alpha-new", 0, 0, handshake=0)], EMPTY_NODE)
+    seen = last_handshakes(store._db, [KEY_A, KEY_B])
+    check("берётся максимум, а не последний снимок", 2_000_100, seen.get(KEY_A))
+    check("профиль без handshake в истории не выдуман", None, seen.get(KEY_B))
+
     store.close()
+
+print("== базы без снимков ==")
+# Таблицу создаёт groxy-snapshot. Бот без него обязан работать.
+import sqlite3  # noqa: E402
+
+check("пустой ответ вместо падения", {}, last_handshakes(sqlite3.connect(":memory:"), [KEY_A]))
 
 print()
 print(f"прошло: {passed}, упало: {failed}")

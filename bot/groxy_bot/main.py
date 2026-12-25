@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import sqlite3
 
@@ -26,6 +26,7 @@ from . import (
     net,
     portal,
     qr,
+    store,
     telegram,
     ui,
 )
@@ -72,10 +73,6 @@ class Bot:
         self._alerts = alerts.AlertState(self._db)
         self._failover = failover.Failover(self._db, self._groxy, cfg.tunnel_device)
         self._last_alert_check = 0.0
-        # Список профилей, показанный в последний раз этому чату. Кнопки несут
-        # порядковый номер, а не имя: в callback_data 64 байта, а имя бывает
-        # до 63 символов, и длинное просто не влезло бы вместе с действием.
-        self._shown: dict[int, list[cli.Client]] = {}
         self._portals: dict[int, list[cli.PortalInfo]] = {}
 
     # -- вход ---------------------------------------------------------------
@@ -286,7 +283,7 @@ class Bot:
         elif action == "reissue!":
             self._do_reissue(chat_id, argument)
         elif action == "rename":
-            client = self._client_at(chat_id, argument)
+            client = self._client_by_key(argument)
             if client is None:
                 self._show_list(chat_id, update.message_id)
                 return
@@ -348,17 +345,18 @@ class Bot:
             self._api.edit(chat_id, message_id, text, keyboard=ui.main_menu())
 
     def _show_list(self, chat_id: int, message_id: int | None) -> None:
-        snapshot = self._groxy.stats()
-        self._shown[chat_id] = list(snapshot.clients)
+        snapshot = self._snapshot()
         text = ui.clients_list(snapshot)
         keyboard = ui.clients_keyboard(snapshot.clients)
         if message_id is None:
-            self._api.send(chat_id, text, keyboard=keyboard)
+            self._api.send(chat_id, text, keyboard=keyboard, parse_mode="HTML")
         else:
-            self._api.edit(chat_id, message_id, text, keyboard=keyboard)
+            self._api.edit(
+                chat_id, message_id, text, keyboard=keyboard, parse_mode="HTML"
+            )
 
     def _show_summary(self, chat_id: int, message_id: int | None) -> None:
-        snapshot = self._groxy.stats()
+        snapshot = self._snapshot()
         text = ui.summary(snapshot)
         keyboard = ui.main_menu()
         if message_id is None:
@@ -437,18 +435,14 @@ class Bot:
         self._show_portals(chat_id, None)
 
     def _show_client(self, chat_id: int, message_id: int | None, argument: str) -> None:
-        client = self._client_at(chat_id, argument)
+        # _client_by_key читает свежий снимок, так что карточка не отстаёт от
+        # жизни на те минуты, что прошли между показом списка и нажатием.
+        client = self._client_by_key(argument)
         if client is None:
             self._show_list(chat_id, message_id)
             return
-        # Карточка рисуется по свежему чтению, а не по списку из памяти:
-        # между показом списка и нажатием проходят минуты, и handshake за это
-        # время устаревает.
-        snapshot = self._groxy.stats(client.name)
-        fresh = snapshot.clients[0] if snapshot.clients else client
-        index = int(argument)
-        text = ui.client_card(fresh)
-        keyboard = ui.client_keyboard(index)
+        text = ui.client_card(client)
+        keyboard = ui.client_keyboard(client.public_key)
         if message_id is None:
             self._api.send(chat_id, text, keyboard=keyboard)
         else:
@@ -457,12 +451,12 @@ class Bot:
     def _ask_confirm(
         self, chat_id: int, message_id: int | None, action: str, argument: str
     ) -> None:
-        client = self._client_at(chat_id, argument)
+        client = self._client_by_key(argument)
         if client is None:
             self._show_list(chat_id, message_id)
             return
         text = ui.CONFIRM_TEXTS[action].format(name=client.name)
-        keyboard = ui.confirm_keyboard(action, int(argument))
+        keyboard = ui.confirm_keyboard(action, client.public_key)
         if message_id is None:
             self._api.send(chat_id, text, keyboard=keyboard)
         else:
@@ -475,7 +469,7 @@ class Bot:
         self._send_config(chat_id, name, conf)
 
     def _do_remove(self, chat_id: int, argument: str) -> None:
-        client = self._client_at(chat_id, argument)
+        client = self._client_by_key(argument)
         if client is None:
             self._show_list(chat_id, None)
             return
@@ -484,7 +478,7 @@ class Bot:
         self._show_list(chat_id, None)
 
     def _do_reissue(self, chat_id: int, argument: str) -> None:
-        client = self._client_at(chat_id, argument)
+        client = self._client_by_key(argument)
         if client is None:
             self._show_list(chat_id, None)
             return
@@ -534,22 +528,40 @@ class Bot:
 
     # -- вспомогательное ----------------------------------------------------
 
-    def _client_at(self, chat_id: int, argument: str) -> cli.Client | None:
-        """Профиль по номеру кнопки из последнего показанного списка.
+    def _snapshot(self) -> cli.Snapshot:
+        """Снимок с давностью, дополненной историей.
 
-        Возвращает None, если список устарел или номер вне его. Это не
-        редкость: человек мог оставить сообщение открытым, а профиль за это
-        время удалили с другого устройства. Молча промахнуться по соседней
-        строке гораздо хуже, чем показать список заново.
+        Ядро обнуляет handshake при подъёме wg0, и без истории все, кто ещё
+        не переподключился, легли бы в низ списка как «ни разу».
         """
-        try:
-            index = int(argument)
-        except ValueError:
+        snapshot = self._groxy.stats()
+        zeroed = [c.public_key for c in snapshot.clients if not c.latest_handshake]
+        seen = store.last_handshakes(self._db, zeroed)
+        if not seen:
+            return snapshot
+        clients = tuple(
+            replace(
+                c,
+                latest_handshake=max(c.latest_handshake, seen.get(c.public_key, 0)),
+            )
+            for c in snapshot.clients
+        )
+        return replace(snapshot, clients=clients)
+
+    def _client_by_key(self, key: str) -> cli.Client | None:
+        """Профиль по публичному ключу из кнопки, по свежему снимку.
+
+        None, если такого профиля уже нет: человек мог оставить сообщение
+        открытым, а профиль за это время удалили с другого устройства.
+        Тогда показывается список заново. Переименование кнопку не ломает:
+        ключ остаётся прежним.
+        """
+        if not key:
             return None
-        clients = self._shown.get(chat_id)
-        if not clients or index < 0 or index >= len(clients):
-            return None
-        return clients[index]
+        for client in self._snapshot().clients:
+            if client.public_key == key:
+                return client
+        return None
 
 
 def main() -> int:
