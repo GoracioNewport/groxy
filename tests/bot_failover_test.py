@@ -11,7 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bot"))
 
-from groxy_bot.cli import EXIT_NO_PATH, CliError, PortalInfo, PortalLink, Snapshot  # noqa: E402
+from groxy_bot.cli import EXIT_BUSY, EXIT_NO_PATH, CliError, PortalInfo, PortalLink, Snapshot  # noqa: E402
 from groxy_bot.failover import Failover, FailoverPolicy  # noqa: E402
 
 NOW = 1_800_000_000
@@ -90,6 +90,7 @@ def make(groxy=None, alive=True, policy=POLICY):
     f = Failover(db, groxy or FakeGroxy(), "wg1", policy)
     f.probe_public = staticmethod(lambda address, port=22: alive)
     f._standby = lambda ip: None
+    f.tunnel_works = lambda since: True
     return f
 
 
@@ -245,6 +246,7 @@ class StatsGroxy(FakeGroxy):
 
 def make_manual(groxy):
     f = make(groxy, policy=FailoverPolicy(confirm_seconds=10))
+    del f.tunnel_works  # здесь проверяется настоящая
     ticks = iter(range(0, 1000, 5))
     f._clock = lambda: next(ticks)
     f._sleep = lambda s: None
@@ -316,6 +318,50 @@ much_later = NOW + POLICY.repick_cooldown_seconds + 1
 f.evaluate(snapshot(much_later - 400), much_later)
 check("после паузы подбор снова разрешён", 2, groxy.repicked)
 
+print("== уйти некуда: подбор повторяется, пока обрыв длится ==")
+groxy = FakeGroxy(deaf={"sweden"})
+f = make(groxy)
+for minute in range(0, 20):
+    f.evaluate(snapshot(NOW - 400), NOW + minute * 60)
+check("попытки раз в пять минут", 4, groxy.repicked)
+groxy.repick = 23456
+messages = [f.evaluate(snapshot(NOW - 400), NOW + m * 60) for m in range(20, 26)]
+check("порт появился — починились", 1, sum("23456" in (m or "") for m in messages))
+
+print("== подбор на прежнем портале не лишает починки новый ==")
+groxy = FakeGroxy()
+f = make(groxy)
+f.evaluate(snapshot(NOW - 400), NOW)
+f.evaluate(snapshot(NOW - 600), NOW + POLICY.switch_after_seconds)
+groxy.repick = 25000
+t = NOW + 600
+message = f.evaluate(snapshot(t - 200, name="sweden"), t)
+check("sweden починен сразу", True, message is not None and "sweden" in message)
+
+print("== занятая блокировка попыткой не считается ==")
+groxy = FakeGroxy(repick=CliError("занято", EXIT_BUSY, ""))
+f = make(groxy)
+f.evaluate(snapshot(NOW - 400), NOW)
+f.evaluate(snapshot(NOW - 460), NOW + 60)
+check("пробуем в следующий же круг", 2, groxy.repicked)
+
+print("== подбор дал handshake, но не данные ==")
+# Свежий handshake отменял бы уход с туннеля, по которому ничего не идёт.
+groxy = FakeGroxy()
+f = make(groxy)
+f.tunnel_works = lambda since: False
+f.evaluate(snapshot(NOW - 400), NOW)
+f.evaluate(snapshot(NOW + 50), NOW + 60)
+f.evaluate(snapshot(NOW + 170), NOW + POLICY.switch_after_seconds)
+check("всё равно ушли", ["sweden"], groxy.switched)
+groxy = FakeGroxy()
+f = make(groxy)
+f.tunnel_works = lambda since: True
+f.evaluate(snapshot(NOW - 400), NOW)
+f.evaluate(snapshot(NOW + 50), NOW + 60)
+check("данные пошли — отсчёт снят", None, f._int("unhealthy_since"))
+check("и доверие вернулось", None, f._get("data_doubted"))
+
 print("== подбор не помог: дальше как раньше ==")
 groxy = FakeGroxy()
 f = make(groxy)
@@ -347,8 +393,18 @@ message = f.evaluate(snapshot(NOW - 600), t)
 check("не переключились", [], groxy.switched)
 check("сказано почему", True, message is not None and "туннель не проходит" in message)
 check("повторно не сообщаем", None, f.evaluate(snapshot(NOW - 700), t + 60))
+f.evaluate(snapshot(t + 100), t + 110)
+f.evaluate(snapshot(t - 300), t + 200)
+again = f.evaluate(snapshot(t - 300), t + 200 + POLICY.switch_after_seconds)
+check("о следующем обрыве сообщаем снова", True, "туннель не проходит" in (again or ""))
+flaps = []
+for i in range(1, 13):
+    f.probe_public = staticmethod(lambda address, port=22, up=i % 4 == 0: up)
+    flaps.append(f.evaluate(snapshot(t - 300), t + 400 + i * 60))
+check("мигающая TCP-проба не плодит тревоги", 1, sum(m is not None for m in flaps))
+f.probe_public = staticmethod(lambda address, port=22: True)
 groxy.deaf.clear()
-f.evaluate(snapshot(NOW - 800), t + 120)
+f.evaluate(snapshot(t - 300), t + 1200)
 check("ожил — ушли сразу, пауза не мешает", ["sweden"], groxy.switched)
 
 print("== из двух запасных берём тот, до которого есть туннель ==")
@@ -391,7 +447,38 @@ check("проверяем не каждый круг", 1, len(groxy.probed))
 groxy.deaf.clear()
 t += POLICY.return_probe_seconds
 message = f.evaluate(snapshot(t - 10, name="sweden"), t)
-check("туннель есть — сообщили", True, message is not None and "туннель проверен" in message)
+check("туннель есть — сообщили", True, message is not None and "(туннель проверен)" in message)
+
+print("== проверка туннеля сломана: сообщаем с оговоркой ==")
+groxy = FakeGroxy()
+f = make(groxy)
+f.evaluate(snapshot(NOW - 400), NOW)
+f.evaluate(snapshot(NOW - 600), NOW + POLICY.switch_after_seconds)
+
+
+def broken(name):
+    raise CliError("sudo отказал", 1, "")
+
+
+groxy.probe_portal = broken
+t = NOW + POLICY.switch_after_seconds + POLICY.return_probe_seconds
+message = f.evaluate(snapshot(t - 10, name="sweden"), t)
+check("не промолчали", True, message is not None and "туннель не проверен" in message)
+
+print("== бот новее CLI: возврат работает и без --force ==")
+
+
+class OldCli(StatsGroxy):
+    def use_portal(self, name, force=False):
+        if force:
+            raise CliError("unknown flag '--force'", 1, "")
+        super().use_portal(name)
+
+
+groxy = OldCli(working={"sweden"})
+f = make_manual(groxy)
+message = f.switch_manually("nether")
+check("вернулись на sweden", ["nether", "sweden"], groxy.switched)
 
 print()
 print(f"прошло: {passed}, упало: {failed}")

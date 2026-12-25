@@ -9,8 +9,9 @@
 **Сначала чинится порт, потом меняется портал.** Адрес портала могут резать на
 одном из аплинков бриджа, а аплинк зависит от порта отправителя: 25.12 с
 четверти портов nether работал полностью. Смена порта не перезапускает `wg1` и
-оставляет клиентов на их портале, поэтому она пробуется первой — один раз на
-обрыв. Не помогла — дальше всё как раньше.
+оставляет клиентов на их портале, поэтому она пробуется первой. Не помогла —
+отсчёт до переключения идёт как раньше, а подбор повторяется, пока обрыв
+длится: уйти может быть некуда или рано, и тогда это единственный выход.
 
 **Переключение стоит всем клиентам нескольких секунд зарубежного трафика.**
 Поэтому оно не происходит по одной неудачной проверке: портал должен быть
@@ -72,9 +73,11 @@ class FailoverPolicy:
     # заработал, прежде чем вернуть прежний. WireGuard с keepalive сходится за
     # секунды; запас — на медленный первый ответ reporter'а.
     confirm_seconds: int = 45
-    # Не подбирать порт чаще. Если найденный порт тут же умер, дело не в нём,
-    # и пора уходить на другой портал, а не перебирать дальше.
+    # Когда подбирать порт снова. После удачного подбора пауза длинная: если
+    # найденный порт тут же умер, дело не в нём, и пора уходить на другой
+    # портал. После неудачного — короткая: порт мог появиться.
     repick_cooldown_seconds: int = 900
+    repick_retry_seconds: int = 300
     # Как часто проверять туннелем портал, с которого пришлось уйти. Проверка
     # мёртвого занимает до полуминуты, и всё это время бот не отвечает.
     return_probe_seconds: int = 900
@@ -303,7 +306,13 @@ class Failover:
         log.warning("туннель до %s не заработал, возвращаю %s", target, previous)
         try:
             # force: мы уже на неработающем портале, отказ оставил бы на нём.
-            self._groxy.use_portal(previous, force=True)
+            try:
+                self._groxy.use_portal(previous, force=True)
+            except cli.CliError as exc:
+                if exc.returncode != 1:
+                    raise
+                # CLI старее бота флага не знает и проверки не делает.
+                self._groxy.use_portal(previous)
         except cli.CliError as exc:
             log.error("возврат не удался: %s", exc)
             return (
@@ -339,11 +348,16 @@ class Failover:
 
         age = now - snapshot.portal.latest_handshake if snapshot.portal.latest_handshake else None
         healthy = age is not None and age <= policy.unhealthy_after_seconds
+        if healthy and self._get("data_doubted") == snapshot.portal.name:
+            # Подбор порта мог добыть handshake без данных. Верить возрасту
+            # handshake после этого нельзя: он обновлялся бы вечно, отменяя
+            # уход с мёртвого туннеля.
+            healthy = self.tunnel_works(0)
 
         if healthy:
             if self._int("unhealthy_since") is not None:
                 log.info("портал %s снова здоров", snapshot.portal.name)
-                self._clear("unhealthy_since")
+                self._recovered()
             return self._maybe_offer_return(snapshot, now)
 
         since = self._int("unhealthy_since")
@@ -354,7 +368,9 @@ class Failover:
                 snapshot.portal.name,
                 "никогда" if age is None else f"{age} с",
             )
-            return self._try_repick(snapshot.portal.name, now)
+        repaired = self._try_repick(snapshot.portal.name, now)
+        if repaired or since is None:
+            return repaired
 
         if now - since < policy.switch_after_seconds:
             return None
@@ -369,26 +385,47 @@ class Failover:
 
         return self._switch_away(snapshot, now, age)
 
+    def _recovered(self) -> None:
+        """Обрыв кончился: о следующем надо сообщать заново."""
+        for key in (
+            "unhealthy_since",
+            "data_doubted",
+            "no_candidate_reported",
+            "no_alive_reported",
+            "no_tunnel_reported",
+        ):
+            self._clear(key)
+
     def _try_repick(self, name: str, now: int) -> str | None:
         """Подобрать другой порт до того же портала. Текст — если помогло.
+
+        Срок следующей попытки у каждого портала свой: подбор, потраченный на
+        прежний портал, не должен оставлять без починки новый.
 
         Неудача не сообщается: отсчёт до переключения уже идёт, и человек
         получит одно сообщение с итогом, а не два с промежуточными.
         """
-        last = self._int("last_repick_at")
-        if last is not None and now - last < self._policy.repick_cooldown_seconds:
-            log.info("порт подбирали %d мин назад, второй раз не пробую", (now - last) // 60)
+        key = f"repick_after:{name}"
+        after = self._int(key)
+        if after is not None and now < after:
             return None
-        self._set("last_repick_at", now)
         try:
             port = self._groxy.repick_port()
         except cli.CliError as exc:
             log.warning("подбор порта до %s не помог: %s", name, exc)
+            if exc.busy:
+                return None  # не попытка: просто не дождались блокировки
+            wait = self._policy.repick_cooldown_seconds
+            if exc.no_path:
+                wait = self._policy.repick_retry_seconds
+                self._set("data_doubted", name)
+            self._set(key, now + wait)
             return None
         if port is None:
             log.info("туннель до %s отвечает, порт не трогаю", name)
             return None
-        self._clear("unhealthy_since")
+        self._set(key, now + self._policy.repick_cooldown_seconds)
+        self._recovered()
         log.warning("туннель до %s восстановлен на порту %d", name, port)
         return f"🔧 Туннель до {name} пропал, восстановил на другом порту ({port})."
 
@@ -422,7 +459,6 @@ class Failover:
                 names = ", ".join(p.name for p in candidates)
                 return f"🚨 {current} не отвечает, запасные тоже: {names}."
             return None
-        self._clear("no_alive_reported")
 
         # Предупреждаем прежний портал до переключения, пока туннель до него
         # ещё может работать.
@@ -453,13 +489,12 @@ class Failover:
                 names = ", ".join(p.name for p in alive)
                 return f"🚨 {current} не отвечает, до запасных туннель не проходит: {names}."
             return None
-        self._clear("no_tunnel_reported")
 
         self._set("last_switch_at", now)
         self._set("switched_from", current)
         # Только что убедились, что он молчит; первая проверка — позже.
         self._set("return_probed_at", now)
-        self._clear("unhealthy_since")
+        self._recovered()
         self._clear("return_offered")
 
         detail = "handshake не было" if age is None else f"handshake {age // 60} мин"
@@ -495,10 +530,18 @@ class Failover:
         try:
             self._groxy.probe_portal(previous)
         except cli.CliError as exc:
-            log.info("%s отвечает по TCP, но туннель не проверен: %s", previous, exc)
-            return None
+            log.info("%s отвечает по TCP, туннель: %s", previous, exc)
+            if exc.busy:
+                self._clear("return_probed_at")
+            if exc.busy or exc.no_path:
+                return None
+            # Сломалась сама проверка (например, старое правило sudoers).
+            # Лучше сообщить с оговоркой, чем промолчать навсегда.
+            checked = "узел, туннель не проверен"
+        else:
+            checked = "туннель проверен"
 
         self._set("return_offered", previous)
         active = snapshot.portal.name if snapshot.portal else "?"
-        return f"ℹ️ {previous} снова отвечает, туннель проверен. Активен {active}."
+        return f"ℹ️ {previous} снова отвечает ({checked}). Активен {active}."
 

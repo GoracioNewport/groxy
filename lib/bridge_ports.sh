@@ -150,6 +150,33 @@ _wg1_alive() {
     ping -n -q -c "${2:-5}" -i 0.3 -W 1 -I wg1 "$1" >/dev/null 2>&1
 }
 
+# Пересадить живой wg1 на порт $2 и сразу заново договориться с порталом.
+#
+# Пир снимается и ставится заново намеренно. Проверка порта заняла сессию на
+# портале, и пока у wg1 цел прежний ключ, он продолжал бы шифровать им в
+# пустоту: WireGuard замечает это только через пятнадцать секунд. Новый пир
+# начинает с handshake.
+#
+# Одной командой: ядро сначала меняет порт, и если тот занят, отказывает, не
+# дойдя до пиров.
+_wg1_move() {
+    local env="${GROXY_DIR}/bridge/portals/$1/portal.env" key
+    key=$(peer_field "${env}" PORTAL_PUBKEY)
+    [[ -n "${key}" ]] || return 1
+    wg set wg1 listen-port "$2" \
+        peer "${key}" remove \
+        peer "${key}" preshared-key <(peer_field "${env}" PSK) \
+        endpoint "$(peer_field "${env}" PORTAL_ENDPOINT):$(peer_field "${env}" PORTAL_PORT)" \
+        allowed-ips 0.0.0.0/0 persistent-keepalive 25
+}
+
+# Запомнить порт, на котором wg1 работает, чтобы он пережил перезапуск.
+_wg1_keep_port() {
+    [[ "$(_portal_saved_port "$1")" != "$2" ]] || return 0
+    _portal_save_port "$1" "$2"
+    bridge_render_wg1_conf
+}
+
 # `groxy bridge probe-portal <name>`. Проверить туннель до неактивного портала,
 # ничего не переключая. Печатает порт, с которого портал ответил.
 bridge_probe_portal() {
@@ -196,6 +223,9 @@ bridge_repick_port() {
 
     if _wg1_alive "${portal_ip}"; then
         log "tunnel to '${name}' answers — nothing to do"
+        # Данные могли пойти уже после того, как прошлый подбор сдался. Тогда
+        # рабочий порт известен только ядру, и перезапуск его потерял бы.
+        _wg1_keep_port "${name}" "${old}"
         printf 'alive\n'
         return 0
     fi
@@ -208,14 +238,14 @@ bridge_repick_port() {
         *) die "cannot check portal '${name}'" ;;
     esac
 
-    wg set wg1 listen-port "${port}" || die "cannot move wg1 to port ${port}"
-    _portal_save_port "${name}" "${port}"
-    bridge_render_wg1_conf
+    _wg1_move "${name}" "${port}" || die "cannot move wg1 to port ${port}"
     log "wg1 moved: port ${old} → ${port}"
 
     local deadline=$(( SECONDS + GROXY_REPICK_CONFIRM ))
     while (( SECONDS < deadline )); do
         if _wg1_alive "${portal_ip}" 1; then
+            # Запоминаем только порт, по которому пошли данные.
+            _wg1_keep_port "${name}" "${port}"
             log "tunnel to '${name}' is back"
             printf '%s\n' "${port}"
             return 0

@@ -6,7 +6,7 @@
 # чем-то из этого не хватает — запускать в контейнере:
 #   docker run --rm --privileged -v "$PWD:/w:ro" alpine:3.20 sh -c \
 #     'apk add -q bash wireguard-tools nftables iptables ipset iproute2 \
-#      iputils util-linux coreutils && bash /w/tests/bridge-ports-netns.sh'
+#      iputils util-linux coreutils iproute2-tc && bash /w/tests/bridge-ports-netns.sh'
 set -uo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -30,6 +30,9 @@ check() {
 }
 br() { ip netns exec "${BR}" "$@"; }
 
+# Намеренно меньше пятнадцати секунд, за которые WireGuard сам заметил бы, что
+# сессию перехватила проверка порта.
+export GROXY_REPICK_CONFIRM=4
 export GROXY_DIR="${T}/groxy" GROXY_WG_DIR="${T}/wg" GROXY_LOCK="${T}/lock"
 mkdir -p "${GROXY_DIR}/bridge/portals" "${GROXY_WG_DIR}" "${T}/bin"
 ( umask 077; wg genkey > "${GROXY_DIR}/bridge/private.key" )
@@ -116,8 +119,28 @@ check "напечатан новый порт" "$(port_now)" "${out}"
 check "порт сменился" yes "$([[ "${out}" != "${OLD}" ]] && echo yes)"
 check "порт из рабочих" 1 $(( $(port_now) % 4 ))
 check "данные пошли" yes "$(tunnel)"
+check "пир ровно один" 1 "$(br wg show wg1 peers | wc -l | tr -d ' ')"
+check "весь трафик в туннель" 0.0.0.0/0 "$(br wg show wg1 allowed-ips | cut -f2)"
 check "интерфейс не пересоздавался" "${IDX}" "$(br cat /sys/class/net/wg1/ifindex)"
 check "порт попал в wg1.conf" 1 "$(grep -c "listen-port ${out} " "${GROXY_WG_DIR}/wg1.conf")"
+
+echo "== handshake есть, данных нет: порт не запоминаем =="
+# Пропускаем только рукопожатие (типы 1-3), пакеты данных (тип 4) теряются.
+SAVED="$(cat "${GROXY_DIR}/bridge/portals/alpha/listen-port")"
+isp "${P1}" 'udp dport 51901 @th,64,8 4 drop'
+groxy repick-port >/dev/null; check "код 12" 12 $?
+check "сохранённый порт прежний" "${SAVED}" "$(cat "${GROXY_DIR}/bridge/portals/alpha/listen-port")"
+isp "${P1}" 'meta l4proto udp udp sport & 3 != 1 drop'
+groxy repick-port >/dev/null; check "починилось" "0 yes" "$? $(tunnel)"
+check "рабочий порт запомнен" "$(port_now)" "$(cat "${GROXY_DIR}/bridge/portals/alpha/listen-port")"
+
+echo "== данные пошли после неудачного подбора: порт всё равно запомнен =="
+isp "${P1}" 'udp dport 51901 @th,64,8 4 drop'
+groxy repick-port >/dev/null; check "код 12" 12 $?
+isp "${P1}" ''
+check "туннель жив" alive "$(groxy repick-port)"
+check "порт запомнен" "$(port_now)" "$(cat "${GROXY_DIR}/bridge/portals/alpha/listen-port")"
+check "и попал в wg1.conf" 1 "$(grep -c "listen-port $(port_now) " "${GROXY_WG_DIR}/wg1.conf")"
 
 echo "== живой туннель repick не трогает =="
 OLD="$(port_now)"
@@ -127,6 +150,18 @@ check "порт прежний" "${OLD}" "$(port_now)"
 echo "== перезапуск держит найденный порт =="
 br systemctl restart wg-quick@wg1
 check "порт тот же" "${OLD}" "$(port_now)"
+check "keepalive включён" 25 "$(br wg show wg1 persistent-keepalive | cut -f2)"
+
+echo "== запуск с сохранённым портом не теряет первый handshake =="
+# Без задержки на канале ошибка не видна: ответ успевает прийти раньше PostUp.
+if ip netns exec "${P1}" tc qdisc add dev e0 root netem delay 50ms 2>/dev/null; then
+    br systemctl restart wg-quick@wg1
+    br ping -c1 -W1 -q -I wg1 10.77.77.1 >/dev/null 2>&1
+    check "данные идут в первую же секунду" yes "$(tunnel)"
+    ip netns exec "${P1}" tc qdisc del dev e0 root
+else
+    echo "  ПРОПУЩЕНО: нет tc netem"
+fi
 
 echo "== занятый порт не мешает интерфейсу подняться =="
 br wg-quick down "${GROXY_WG_DIR}/wg1.conf" >/dev/null 2>&1

@@ -79,10 +79,20 @@ bridge_render_wg1_conf() {
     # даёт интерфейсу подняться вовсе, и все клиенты остаются без зарубежного
     # трафика. А занять его может Xray, который держит сокеты на портах, куда
     # ходят клиенты. Здесь неудача значит лишь «остались на случайном порту».
-    local saved_port port_line=''
+    #
+    # Keepalive в этом случае включается там же, после порта, а не в [Peer].
+    # С ним WireGuard шлёт инициацию сразу при подъёме, ещё со случайного
+    # порта; ответ приходит уже в закрытый сокет, а повтор — только через
+    # пять секунд. Замерено: 5,1 с простоя на каждый запуск против 0,1 с.
+    local saved_port port_line='' keepalive_line='
+PersistentKeepalive = 25'
     saved_port=$(_portal_saved_port "${portal_name}")
-    [[ -z "${saved_port}" ]] || port_line="
-PostUp = wg set %i listen-port ${saved_port} || true"
+    if [[ -n "${saved_port}" ]]; then
+        port_line="
+PostUp = wg set %i listen-port ${saved_port} || true
+PostUp = wg set %i peer ${PORTAL_PUBKEY} persistent-keepalive 25"
+        keepalive_line=''
+    fi
 
     write_atomic "${GROXY_RENDER_DIR:-${GROXY_WG_DIR}}/wg1.conf" 600 <<EOF
 # Managed by groxy ${GROXY_VERSION}. Do not edit by hand —
@@ -143,8 +153,7 @@ PostDown = ip route del 9.9.9.9/32 dev %i 2>/dev/null || true
 PublicKey = ${PORTAL_PUBKEY}
 PresharedKey = ${PSK}
 Endpoint = ${PORTAL_ENDPOINT}:${PORTAL_PORT}
-AllowedIPs = 0.0.0.0/0
-PersistentKeepalive = 25
+AllowedIPs = 0.0.0.0/0${keepalive_line}
 EOF
 }
 
